@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""wbstack: process/config manager for wb-connect's nginx + control plane.
+
+Commands:
+  render                 render nginx.conf + helper files into the state dir
+  start                  render, start wbexec + edge helper + nginx
+  stop                   stop nginx + managed services
+  restart                stop then start
+  status                 show PID / health status
+  logs [service]         show recent log lines (or print log path)
+  check                  render + nginx -t + local health probe
+
+The stack owns only the execution control plane, generic edge helper and the
+single public nginx port. Application upstreams and their route snippets/hooks
+belong to the deployment config repo; wb-connect has no service knowledge.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+TEMPLATE = REPO / "edge" / "nginx.conf.tmpl"
+SW_SRC = REPO / "edge" / "sw.js"
+WBEXEC_BIN = REPO / "connect" / "bin" / "wbexec"
+EDGE_BIN = REPO / "connect" / "bin" / "edge-helper"
+
+DEFAULTS = {
+    "WB_BIND": "0.0.0.0",
+    "WB_PORT": "3000",
+    "WB_CONTROL_BIND": "127.0.0.1",
+    "WB_CONTROL_PORT": "3101",
+    "EDGE_BIND": "127.0.0.1",
+    "EDGE_PORT": "3102",
+    "EDGE_PUBLIC_HOST": "",
+    "EDGE_HOOKS_FILE": "",
+    "ROUTES_DIR": "",
+    "SANDBOX_HOST": "localhost",
+    "PUBLIC_SCHEME": "https",
+    "WB_STATE_DIR": str(REPO / ".state"),
+    "WB_WORKDIR": "/workspace",
+    "WB_SHELL": "",
+    "WB_EXEC_TOKEN": "",
+    "WB_MAX_TIMEOUT": "600",
+    "WB_MAX_OUTPUT": "262144",
+    "WBEXEC_BIN": str(WBEXEC_BIN),
+    "EDGE_HELPER_BIN": str(EDGE_BIN),
+    "NGINX_BIN": "nginx",
+    "NGINX_USER": "",
+}
+
+
+def load_config(path):
+    cfg = dict(DEFAULTS)
+    if path:
+        p = Path(path)
+        if not p.exists():
+            raise SystemExit("config file not found: %s" % p)
+        for raw in p.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            key, sep, value = line.partition("=")
+            if not sep:
+                continue
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            cfg[key] = value
+    for key in list(cfg):
+        if key in os.environ:
+            cfg[key] = os.environ[key]
+    return cfg
+
+
+def host_only(value):
+    value = (value or "").strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        return value[1:end] if end > 0 else value
+    if value.count(":") == 1:
+        return value.split(":", 1)[0]
+    return value
+
+
+def state_dir(cfg):
+    p = Path(cfg["WB_STATE_DIR"]).expanduser()
+    if not p.is_absolute():
+        p = (REPO / p).resolve()
+    return p
+
+
+def resolve_dir(cfg, key, default_sub):
+    raw = (cfg.get(key) or "").strip()
+    if not raw:
+        return state_dir(cfg) / default_sub
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = (REPO / p).resolve()
+    return p
+
+
+def hooks_file(cfg):
+    raw = (cfg.get("EDGE_HOOKS_FILE") or "").strip()
+    if not raw:
+        return state_dir(cfg) / "hooks.json"
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = (REPO / p).resolve()
+    return p
+
+
+def pid_file(cfg, name):
+    return state_dir(cfg) / ("%s.pid" % name)
+
+
+def log_file(cfg, name):
+    return state_dir(cfg) / ("%s.log" % name)
+
+
+def read_pid(path):
+    try:
+        return int(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def pid_cmdline(pid):
+    try:
+        raw = Path("/proc/%d/cmdline" % pid).read_bytes()
+    except OSError:
+        return ""
+    return raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+
+
+def pid_matches(pid, marker):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    if not marker:
+        return True
+    return marker in pid_cmdline(pid)
+
+
+def wait_until(predicate, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def http_ok(url, timeout=1.5):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return 200 <= resp.status < 400
+    except Exception:
+        return False
+
+
+def render(cfg):
+    state = state_dir(cfg)
+    state.mkdir(parents=True, exist_ok=True)
+    routes_src = resolve_dir(cfg, "ROUTES_DIR", "routes.d")
+    routes_src.mkdir(parents=True, exist_ok=True)
+    routes = state / "rendered-routes.d"
+    routes.mkdir(parents=True, exist_ok=True)
+    for old in routes.glob("*.conf"):
+        old.unlink()
+    hooks = hooks_file(cfg)
+    if not hooks.exists():
+        if (cfg.get("EDGE_HOOKS_FILE") or "").strip():
+            raise SystemExit("hooks file not found: %s" % hooks)
+        hooks.parent.mkdir(parents=True, exist_ok=True)
+        hooks.write_text('{"hooks": {}}\n', encoding="utf-8")
+    tmp = state / "nginx-tmp"
+    for sub in ("body", "proxy", "fastcgi", "uwsgi", "scgi"):
+        (tmp / sub).mkdir(parents=True, exist_ok=True)
+    sw_dst = state / "sw.js"
+    shutil.copyfile(SW_SRC, sw_dst)
+    os.chmod(sw_dst, 0o644)
+
+    nginx_user = cfg.get("NGINX_USER", "").strip()
+    if os.geteuid() == 0:
+        nginx_user_line = "user %s;" % (nginx_user or "root")
+    else:
+        nginx_user_line = "# nginx runs as the current (non-root) user"
+
+    replacements = {
+        "NGINX_USER_LINE": nginx_user_line,
+        "STATE_DIR": str(state),
+        "TMP_DIR": str(tmp),
+        "SW_JS_PATH": str(sw_dst),
+        "ROUTES_DIR": str(routes),
+        "WB_BIND": cfg["WB_BIND"],
+        "WB_PORT": cfg["WB_PORT"],
+        "WB_CONTROL_HOST": cfg["WB_CONTROL_BIND"],
+        "WB_CONTROL_PORT": cfg["WB_CONTROL_PORT"],
+        "EDGE_HOST": cfg["EDGE_BIND"],
+        "EDGE_PORT": cfg["EDGE_PORT"],
+        "PUBLIC_SCHEME": cfg["PUBLIC_SCHEME"],
+    }
+    replacements["SANDBOX_HOST"] = cfg["SANDBOX_HOST"]
+    for key, value in cfg.items():
+        replacements.setdefault(key, value)
+    for src in sorted(routes_src.glob("*.conf")):
+        route_text = src.read_text(encoding="utf-8")
+        for key, value in replacements.items():
+            route_text = route_text.replace("@@%s@@" % key, str(value))
+        (routes / src.name).write_text(route_text, encoding="utf-8")
+    text = TEMPLATE.read_text(encoding="utf-8")
+    for key, value in replacements.items():
+        text = text.replace("@@%s@@" % key, str(value))
+    if "@@" in text:
+        raise SystemExit("unreplaced placeholder in nginx template")
+    conf = state / "nginx.conf"
+    conf.write_text(text, encoding="utf-8")
+    return state, conf
+
+
+def nginx_bin(cfg):
+    candidate = cfg.get("NGINX_BIN") or "nginx"
+    resolved = shutil.which(candidate)
+    if not resolved and Path(candidate).exists():
+        resolved = candidate
+    if not resolved:
+        raise SystemExit("nginx not found; install it (apt-get install -y nginx) or set NGINX_BIN")
+    return resolved
+
+
+def go_bin(cfg, key, default):
+    candidate = cfg.get(key) or str(default)
+    path = Path(candidate)
+    if not path.is_absolute():
+        path = (REPO / path).resolve()
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path)
+    resolved = shutil.which(candidate)
+    if resolved:
+        return resolved
+    raise SystemExit("missing Go binary: %s (build with: bash scripts/build-go.sh)" % path)
+
+
+def service_env(cfg):
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith(("WB_", "EDGE_")):
+            env.pop(key, None)
+    return env
+
+
+def start_service(cfg, name, cmd, extra_env, marker):
+    pid_path = pid_file(cfg, name)
+    pid = read_pid(pid_path)
+    if pid and pid_matches(pid, marker):
+        return pid
+    if pid_path.exists():
+        pid_path.unlink()
+    log_path = log_file(cfg, name)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    env = service_env(cfg)
+    env.update(extra_env)
+    log = open(log_path, "ab", buffering=0)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        log.close()
+    pid_path.write_text(str(proc.pid))
+    return proc.pid
+
+
+def start_wbexec(cfg):
+    env = {
+        "WB_BIND": cfg["WB_CONTROL_BIND"],
+        "WB_PORT": cfg["WB_CONTROL_PORT"],
+        "WB_WORKDIR": cfg["WB_WORKDIR"],
+        "WB_MAX_TIMEOUT": cfg["WB_MAX_TIMEOUT"],
+        "WB_MAX_OUTPUT": cfg["WB_MAX_OUTPUT"],
+        "WB_STATE_DIR": str(state_dir(cfg)),
+    }
+    for key in ("WB_SHELL", "WB_EXEC_TOKEN", "WB_MAX_BODY", "WB_MAX_UPLOAD", "WB_TIMEOUT"):
+        if cfg.get(key):
+            env[key] = cfg[key]
+    binary = go_bin(cfg, "WBEXEC_BIN", WBEXEC_BIN)
+    return start_service(cfg, "wbexec", [binary], env, binary)
+
+
+def start_edge(cfg):
+    hook_path = hooks_file(cfg)
+    if not hook_path.exists():
+        raise SystemExit("hooks file not found: %s (run render first)" % hook_path)
+    public_host = cfg.get("EDGE_PUBLIC_HOST") or cfg.get("SANDBOX_HOST") or "127.0.0.1"
+    env = {
+        "EDGE_BIND": cfg["EDGE_BIND"],
+        "EDGE_PORT": cfg["EDGE_PORT"],
+        "EDGE_HOOKS_FILE": str(hook_path),
+        "EDGE_PUBLIC_HOST": host_only(public_host),
+    }
+    binary = go_bin(cfg, "EDGE_HELPER_BIN", EDGE_BIN)
+    return start_service(cfg, "edge", [binary], env, binary)
+
+
+def stop_pid(pid_path, marker, timeout=5.0):
+    pid = read_pid(pid_path)
+    if not pid:
+        pid_path.unlink(missing_ok=True)
+        return False
+    if not pid_matches(pid, marker):
+        pid_path.unlink(missing_ok=True)
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    if not wait_until(lambda: not pid_matches(pid, marker), timeout):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        wait_until(lambda: not pid_matches(pid, marker), 1.0)
+    pid_path.unlink(missing_ok=True)
+    return True
+
+
+def render_or_die(cfg):
+    state, conf = render(cfg)
+    nginx = nginx_bin(cfg)
+    result = subprocess.run(
+        [nginx, "-c", str(conf), "-t"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    if result.returncode != 0:
+        sys.stderr.write(result.stdout or "nginx -t failed\n")
+        raise SystemExit(result.returncode)
+    return state, conf, nginx
+
+
+def start_nginx(cfg, conf, nginx):
+    pid_path = pid_file(cfg, "nginx")
+    pid = read_pid(pid_path)
+    if pid and pid_matches(pid, "nginx"):
+        return pid
+    pid_path.unlink(missing_ok=True)
+    result = subprocess.run(
+        [nginx, "-c", str(conf)],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    if result.returncode != 0:
+        sys.stderr.write(result.stdout or "nginx failed to start\n")
+        raise SystemExit(result.returncode)
+    if not wait_until(lambda: bool(read_pid(pid_path)), 5):
+        raise SystemExit("nginx did not write pid file")
+    return read_pid(pid_path)
+
+
+def cmd_render(cfg, _args):
+    state, conf = render(cfg)
+    print("rendered: %s" % conf)
+    print("state:    %s" % state)
+
+
+def cmd_check(cfg, _args):
+    state, conf, nginx = render_or_die(cfg)
+    print("nginx config OK: %s" % conf)
+    checks = {
+        "wbexec health": "http://%s:%s/healthz" % (cfg["WB_CONTROL_BIND"], cfg["WB_CONTROL_PORT"]),
+        "edge health": "http://%s:%s/healthz" % (cfg["EDGE_BIND"], cfg["EDGE_PORT"]),
+        "public health": "http://127.0.0.1:%s/healthz" % cfg["WB_PORT"],
+    }
+    ok = True
+    for label, url in checks.items():
+        result = http_ok(url)
+        ok = ok and result
+        print("%-16s %s %s" % (label, "OK" if result else "FAIL", url))
+    if not ok:
+        raise SystemExit(1)
+
+
+def cmd_start(cfg, _args):
+    state, conf, nginx = render_or_die(cfg)
+    wb_pid = start_wbexec(cfg)
+    edge_pid = start_edge(cfg)
+
+    wb_health = "http://%s:%s/healthz" % (cfg["WB_CONTROL_BIND"], cfg["WB_CONTROL_PORT"])
+    edge_health = "http://%s:%s/healthz" % (cfg["EDGE_BIND"], cfg["EDGE_PORT"])
+    if not wait_until(lambda: http_ok(wb_health), 8):
+        raise SystemExit("wbexec failed health check: %s" % wb_health)
+    if not wait_until(lambda: http_ok(edge_health), 8):
+        raise SystemExit("edge helper failed health check: %s" % edge_health)
+    nginx_pid = start_nginx(cfg, conf, nginx)
+    public_health = "http://127.0.0.1:%s/healthz" % cfg["WB_PORT"]
+    if not wait_until(lambda: http_ok(public_health), 8):
+        raise SystemExit("public nginx health check failed: %s" % public_health)
+    print("wbexec  pid=%s  %s" % (wb_pid, wb_health))
+    print("edge    pid=%s  %s" % (edge_pid, edge_health))
+    print("nginx   pid=%s  public=%s:%s" % (nginx_pid, cfg["WB_BIND"], cfg["WB_PORT"]))
+    print("config  %s" % conf)
+
+
+def cmd_stop(cfg, _args):
+    stopped = []
+    for name, marker in (
+        ("nginx", "nginx"),
+        ("wbexec", go_bin(cfg, "WBEXEC_BIN", WBEXEC_BIN)),
+        ("edge", go_bin(cfg, "EDGE_HELPER_BIN", EDGE_BIN)),
+    ):
+        if stop_pid(pid_file(cfg, name), marker):
+            stopped.append(name)
+    print("stopped: %s" % (", ".join(stopped) if stopped else "nothing"))
+
+
+def cmd_status(cfg, _args):
+    rows = []
+    for name, marker, url in (
+        ("wbexec", go_bin(cfg, "WBEXEC_BIN", WBEXEC_BIN), "http://%s:%s/healthz" % (cfg["WB_CONTROL_BIND"], cfg["WB_CONTROL_PORT"])),
+        ("edge", go_bin(cfg, "EDGE_HELPER_BIN", EDGE_BIN), "http://%s:%s/healthz" % (cfg["EDGE_BIND"], cfg["EDGE_PORT"])),
+        ("nginx", "nginx", "http://127.0.0.1:%s/healthz" % cfg["WB_PORT"]),
+    ):
+        pid = read_pid(pid_file(cfg, name))
+        running = pid_matches(pid, marker)
+        health = http_ok(url) if running else False
+        rows.append((name, pid if running else None, health))
+    for name, pid, health in rows:
+        print("%-8s %-8s health=%s" % (name, ("pid=%s" % pid) if pid else "stopped", "OK" if health else "FAIL"))
+    if not all(pid for _, pid, _ in rows) or not all(ok for _, _, ok in rows):
+        raise SystemExit(1)
+
+
+def cmd_logs(cfg, args):
+    service = args.service or "nginx"
+    path = log_file(cfg, service)
+    if not path.exists():
+        raise SystemExit("log not found: %s" % path)
+    print("# %s" % path)
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line in lines[-args.lines:]:
+        print(line)
+
+
+def cmd_health(cfg, _args):
+    state = state_dir(cfg)
+    ngx_pid = read_pid(pid_file(cfg, "nginx"))
+    wb_pid = read_pid(pid_file(cfg, "wbexec"))
+    edge_pid = read_pid(pid_file(cfg, "edge"))
+    data = {
+        "state_dir": str(state),
+        "pids": {
+            "nginx": ngx_pid if pid_matches(ngx_pid, "nginx") else None,
+            "wbexec": wb_pid if pid_matches(wb_pid, go_bin(cfg, "WBEXEC_BIN", WBEXEC_BIN)) else None,
+            "edge": edge_pid if pid_matches(edge_pid, go_bin(cfg, "EDGE_HELPER_BIN", EDGE_BIN)) else None,
+        },
+    }
+    print(json.dumps(data, indent=2))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="wbstack")
+    parser.add_argument("--config", default=os.environ.get("WB_STACK_CONFIG", "/workspace/etc/wb.env"))
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("render")
+    sub.add_parser("start")
+    sub.add_parser("stop")
+    sub.add_parser("restart")
+    sub.add_parser("status")
+    sub.add_parser("check")
+    sub.add_parser("health")
+    p_logs = sub.add_parser("logs")
+    p_logs.add_argument("service", nargs="?", default="nginx")
+    p_logs.add_argument("--lines", type=int, default=80)
+    args = parser.parse_args(argv)
+
+    cfg = load_config(args.config)
+    handlers = {
+        "render": cmd_render,
+        "start": cmd_start,
+        "stop": cmd_stop,
+        "restart": lambda c, a: (cmd_stop(c, a), cmd_start(c, a)),
+        "status": cmd_status,
+        "check": cmd_check,
+        "logs": cmd_logs,
+        "health": cmd_health,
+    }
+    try:
+        handlers[args.command](cfg, args)
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

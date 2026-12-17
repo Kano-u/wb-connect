@@ -1,0 +1,156 @@
+@@NGINX_USER_LINE@@
+worker_processes auto;
+pid @@STATE_DIR@@/nginx.pid;
+error_log @@STATE_DIR@@/nginx-error.log info;
+
+events {
+    worker_connections 2048;
+    multi_accept on;
+}
+
+http {
+    types {
+        text/html html htm;
+        text/css css;
+        application/javascript js mjs;
+        application/json json;
+        application/xml xml;
+        text/plain txt;
+        image/svg+xml svg;
+        image/png png;
+        image/jpeg jpg jpeg;
+        image/gif gif;
+        image/x-icon ico;
+        font/woff woff;
+        font/woff2 woff2;
+        application/wasm wasm;
+        application/octet-stream bin;
+    }
+    default_type application/octet-stream;
+
+    access_log @@STATE_DIR@@/nginx-access.log;
+    client_body_temp_path @@TMP_DIR@@/body;
+    proxy_temp_path @@TMP_DIR@@/proxy;
+    fastcgi_temp_path @@TMP_DIR@@/fastcgi;
+    uwsgi_temp_path @@TMP_DIR@@/uwsgi;
+    scgi_temp_path @@TMP_DIR@@/scgi;
+
+    sendfile on;
+    tcp_nopush on;
+    keepalive_timeout 65;
+    server_tokens off;
+    client_max_body_size 70m;
+    client_body_buffer_size 128k;
+
+    # For WebSocket upgrades pass "upgrade"; otherwise keep upstream HTTP/1.1
+    # connections reusable (empty Connection header).
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ''      '';
+    }
+
+    upstream wbexec_upstream {
+        server @@WB_CONTROL_HOST@@:@@WB_CONTROL_PORT@@;
+        keepalive 16;
+    }
+    upstream edge_helper_upstream {
+        server @@EDGE_HOST@@:@@EDGE_PORT@@;
+        keepalive 8;
+    }
+
+    server {
+        listen @@WB_BIND@@:@@WB_PORT@@;
+        server_name _;
+        absolute_redirect off;
+
+        # ------------------------------------------------------------------
+        # Control plane: workbuddy-exec (pure execution service)
+        # ------------------------------------------------------------------
+        location = / {
+            proxy_pass http://wbexec_upstream/;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto @@PUBLIC_SCHEME@@;
+        }
+
+        location = /__status {
+            proxy_pass http://wbexec_upstream/;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto @@PUBLIC_SCHEME@@;
+        }
+
+        location = /healthz {
+            proxy_pass http://wbexec_upstream/healthz;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto @@PUBLIC_SCHEME@@;
+            proxy_read_timeout 30s;
+        }
+
+        location ~ ^/(__exec|exec)$ {
+            proxy_pass http://wbexec_upstream;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto @@PUBLIC_SCHEME@@;
+            proxy_read_timeout 650s;
+            proxy_send_timeout 650s;
+        }
+
+        location ~ ^/(__upload|upload)$ {
+            proxy_pass http://wbexec_upstream;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto @@PUBLIC_SCHEME@@;
+            proxy_read_timeout 650s;
+            proxy_send_timeout 650s;
+        }
+
+        location ~ ^/(__download|download)$ {
+            proxy_pass http://wbexec_upstream;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto @@PUBLIC_SCHEME@@;
+            proxy_buffering off;
+            proxy_read_timeout 650s;
+        }
+
+        # ------------------------------------------------------------------
+        # Root-scope Service Worker neutraliser. The shared sandbox origin
+        # must never let an old root worker hijack installed app paths.
+        # ------------------------------------------------------------------
+        location = /sw.js {
+            alias @@SW_JS_PATH@@;
+            default_type application/javascript;
+            add_header Cache-Control "no-store" always;
+        }
+
+        # Service-specific locations (routes.d). Each route owns its auth
+        # subrequest, headers, timeouts and upstream.
+        include @@ROUTES_DIR@@/*.conf;
+
+        # Unknown paths return a small JSON 404 instead of proxying anywhere.
+        location / {
+            default_type application/json;
+            return 404 '{"ok":false,"error":"not found"}';
+        }
+    }
+}
