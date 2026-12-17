@@ -153,11 +153,41 @@ func (s *Server) handleCookieLogin(hook Hook, w http.ResponseWriter, r *http.Req
 			break
 		}
 	}
+	token := s.readCachedText(hook.TokenFile)
+	loginLocation := ""
+	if token != "" {
+		var b strings.Builder
+		b.WriteString(hook.LoginPath)
+		b.WriteByte('?')
+		first := true
+		for _, p := range pairs {
+			if p.key == hook.TokenParam {
+				continue
+			}
+			if !first {
+				b.WriteByte('&')
+			}
+			first = false
+			b.WriteString(url.QueryEscape(p.key))
+			b.WriteByte('=')
+			b.WriteString(url.QueryEscape(p.value))
+		}
+		if !first {
+			b.WriteByte('&')
+		}
+		b.WriteString(url.QueryEscape(hook.TokenParam))
+		b.WriteByte('=')
+		b.WriteString(url.QueryEscape(token))
+		loginLocation = b.String()
+	}
 	if hasCookie(r.Header.Get("Cookie"), hook.CookieName) || hasTokenParam {
-		writeResponse(w, r, http.StatusNoContent, nil, nil)
+		var headers map[string]string
+		if loginLocation != "" {
+			headers = map[string]string{hook.LoginHeader: loginLocation}
+		}
+		writeResponse(w, r, http.StatusNoContent, nil, headers)
 		return
 	}
-	token := s.readCachedText(hook.TokenFile)
 	if token == "" {
 		writeJSON(w, r, hook.MissingStatus, map[string]any{
 			"ok":    false,
@@ -165,30 +195,8 @@ func (s *Server) handleCookieLogin(hook Hook, w http.ResponseWriter, r *http.Req
 		}, nil)
 		return
 	}
-	var b strings.Builder
-	b.WriteString(hook.LoginPath)
-	b.WriteByte('?')
-	first := true
-	for _, p := range pairs {
-		if p.key == hook.TokenParam {
-			continue
-		}
-		if !first {
-			b.WriteByte('&')
-		}
-		first = false
-		b.WriteString(url.QueryEscape(p.key))
-		b.WriteByte('=')
-		b.WriteString(url.QueryEscape(p.value))
-	}
-	if !first {
-		b.WriteByte('&')
-	}
-	b.WriteString(url.QueryEscape(hook.TokenParam))
-	b.WriteByte('=')
-	b.WriteString(url.QueryEscape(token))
 	writeResponse(w, r, hook.RedirectStatus, nil, map[string]string{
-		hook.LoginHeader: b.String(),
+		hook.LoginHeader: loginLocation,
 	})
 }
 
