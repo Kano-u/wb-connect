@@ -42,6 +42,7 @@ DEFAULTS = {
     "EDGE_PUBLIC_HOST": "",
     "EDGE_HOOKS_FILE": "",
     "ROUTES_DIR": "",
+    "ROOT_CONF_FILE": "",
     "SANDBOX_HOST": "localhost",
     "PUBLIC_SCHEME": "https",
     "WB_STATE_DIR": str(REPO / ".state"),
@@ -200,8 +201,34 @@ def render(cfg):
     else:
         nginx_user_line = "# nginx runs as the current (non-root) user"
 
+    root_conf_cfg = (cfg.get("ROOT_CONF_FILE") or "").strip()
+    if root_conf_cfg:
+        root_conf = Path(root_conf_cfg).expanduser()
+        if not root_conf.is_absolute():
+            root_conf = (REPO / root_conf).resolve()
+        if not root_conf.exists():
+            raise SystemExit("root conf file not found: %s" % root_conf)
+    else:
+        root_conf = state / "root-default.conf"
+        root_conf.write_text(
+            "        location = / {\n"
+            "            proxy_pass http://wbexec_upstream/;\n"
+            "            proxy_http_version 1.1;\n"
+            "            proxy_set_header Connection \"\";\n"
+            "            proxy_set_header Host $host;\n"
+            "            proxy_set_header X-Real-IP $remote_addr;\n"
+            "            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+            "            proxy_set_header X-Forwarded-Proto %s;\n"
+            "        }\n"
+            "        location / {\n"
+            "            default_type application/json;\n"
+            "            return 404 '{\"ok\":false,\"error\":\"not found\"}';\n"
+            "        }\n" % cfg["PUBLIC_SCHEME"],
+            encoding="utf-8",
+        )
     replacements = {
         "NGINX_USER_LINE": nginx_user_line,
+        "ROOT_CONF_FILE": str(root_conf),
         "STATE_DIR": str(state),
         "TMP_DIR": str(tmp),
         "SW_JS_PATH": str(sw_dst),
