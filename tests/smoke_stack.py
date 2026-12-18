@@ -607,6 +607,87 @@ def phase_a_checks(tmp, routes, stack, request):
     expect(status == 200, "reload fallback did not start the stack")
 
 
+def phase_c1_services(tmp, stack, request):
+    """C1: service manifest generates routes/index and reloads with manual routes."""
+    state = tmp / "state"
+    manifest = tmp / "services.json"
+    routes = tmp / "routes.d"
+    services = [{
+        "name": "svc",
+        "title": "Mock Service",
+        "path": "/svc/",
+        "upstream": "127.0.0.1:%d" % APP_PORT,
+        "websocket": True,
+        "health": {"type": "http", "url": "http://127.0.0.1:%d/healthz" % APP_PORT},
+        "auth": {"hook": "/_internal/login"},
+    }]
+    manifest.write_text(json.dumps({"services": services}, indent=2), encoding="utf-8")
+
+    result = stack("reload")
+    expect("reloaded nginx" in result.stdout and "config" in result.stdout,
+           "manifest service reload failed: %s" % result.stdout)
+    expect((state / "rendered-services.d" / "svc.conf").exists(),
+           "generated service route missing")
+    generated = (state / "rendered-services.d" / "svc.conf").read_text(encoding="utf-8")
+    expect("location /svc/ {" in generated and "auth_request /_internal/login;" in generated
+           and "proxy_pass http://127.0.0.1:%d;" % APP_PORT in generated
+           and "proxy_set_header Upgrade $http_upgrade;" in generated,
+           "generated service route content wrong: %s" % generated)
+    # The hook location is handwritten in routes.d, so it must not be regenerated.
+    expect(not (state / "rendered-services.d" / "_hooks.conf").exists(),
+           "handwritten hook location must not be generated again")
+    expect("include %s/*.conf;" % (state / "rendered-services.d") in
+           (state / "nginx.conf").read_text(encoding="utf-8"),
+           "nginx.conf must include rendered-services.d")
+
+    index = json.loads((state / "services-index.json").read_text(encoding="utf-8"))
+    status_json = json.loads((state / "status.json").read_text(encoding="utf-8"))
+    expect(index["config_hash"] == status_json["config_hash"]
+           and index["source"] == str(manifest)
+           and len(index["services"]) == 1,
+           "services-index.json wrong: %s" % index)
+    entry = index["services"][0]
+    expect(entry["name"] == "svc" and entry["title"] == "Mock Service"
+           and entry["path"] == "/svc/" and entry["websocket"] is True
+           and entry["auth"] == {"hook": "/_internal/login"},
+           "service entry wrong: %s" % entry)
+
+    cookie_name = "app-auth-" + base64.urlsafe_b64encode(
+        hashlib.sha256(SANDBOX_HOST.encode("utf-8")).digest()
+    ).decode("ascii").rstrip("=")
+    status, _, _ = request("/svc/")
+    expect(status == 401, "service auth hook should reject without cookie: %s" % status)
+    status, _, data = request("/svc/hello?x=1", headers={
+        "Cookie": "%s=abc" % cookie_name,
+        "Upgrade": "websocket",
+        "Connection": "Upgrade",
+    })
+    payload = json.loads(data)
+    expect(status == 200 and payload["path"] == "/svc/hello?x=1",
+           "manifest service proxy path wrong: %s %s" % (status, payload))
+    expect(payload["headers"].get("upgrade") == "websocket"
+           and payload["headers"].get("connection", "").lower() == "upgrade",
+           "manifest websocket headers missing: %s" % payload["headers"])
+    status, _, data = request("/api/models")
+    expect(status == 200 and json.loads(data)["service"] == "app",
+           "handwritten routes must keep working beside the manifest")
+
+    # Manifest errors are reported at render time and leave the running config active.
+    duplicate = services + [{
+        "name": "other", "path": "/other/", "upstream": "127.0.0.1:%d" % APP_PORT,
+    }]
+    manifest.write_text(json.dumps({"services": duplicate}, indent=2), encoding="utf-8")
+    result = stack("reload", check=False)
+    expect(result.returncode != 0 and "duplicate upstream port" in result.stdout
+           and "svc" in result.stdout and "other" in result.stdout
+           and str(manifest) in result.stdout,
+           "duplicate manifest port must fail reload with clear error: %s" % result.stdout)
+    status, _, data = request("/svc/hello", headers={"Cookie": "%s=abc" % cookie_name})
+    expect(status == 200 and json.loads(data)["path"] == "/svc/hello",
+           "running service must survive rejected manifest")
+    manifest.write_text(json.dumps({"services": services}, indent=2), encoding="utf-8")
+
+
 def main():
     if not shutil.which("nginx"):
         print("SKIP: nginx not installed", file=sys.stderr)
@@ -704,6 +785,8 @@ location /api/ {
     }), encoding="utf-8")
 
     cfg = tmp / "wb.env"
+    manifest = tmp / "services.json"
+    manifest.write_text(json.dumps({"services": []}), encoding="utf-8")
     cfg.write_text(
         "\n".join([
             "WB_BIND=127.0.0.1",
@@ -714,6 +797,7 @@ location /api/ {
             "EDGE_PORT=%d" % EDGE_PORT,
             "EDGE_HOOKS_FILE=%s" % hooks_file,
             "ROUTES_DIR=%s" % routes,
+            "SERVICES_FILE=%s" % manifest,
             "SANDBOX_HOST=%s" % SANDBOX_HOST,
             "PUBLIC_SCHEME=https",
             "WB_STATE_DIR=%s" % (tmp / "state"),
@@ -811,6 +895,7 @@ location /api/ {
         phase_b3_transfer(tmp, request)
         phase_b4_pack_artifacts(tmp, request)
         phase_b5_protocol(env, request)
+        phase_c1_services(tmp, stack, request)
         phase_a_checks(tmp, routes, stack, request)
 
         print("SMOKE OK")

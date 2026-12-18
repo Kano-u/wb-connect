@@ -174,8 +174,9 @@ http {
             add_header X-WB-Config "@@CONFIG_HASH@@" always;
         }
 
-        # Service-specific locations (routes.d). Each route owns its auth
-        # subrequest, headers, timeouts and upstream.
+        # Service-specific locations (routes.d and the service manifest).
+        # Each route owns its auth subrequest, headers, timeouts and upstream.
+        include @@SERVICES_DIR@@/*.conf;
         include @@ROUTES_DIR@@/*.conf;
 
         # Unknown paths return a small JSON 404 instead of proxying anywhere.

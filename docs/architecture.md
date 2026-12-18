@@ -28,6 +28,7 @@ nginx（唯一公网端口，数据面）
   ├─ /__capabilities            → 127.0.0.1:3101  wbexec 协议能力探测
   ├─ /healthz                   → 127.0.0.1:3101  wbexec 健康检查
   ├─ /sw.js                     → 自销毁 Service Worker（防根作用域 SW 劫持）
+  ├─ include RENDERED_SERVICES_DIR/*.conf → 服务清单生成的路由（由 wbstack 渲染）
   ├─ include ROUTES_DIR/*.conf  → 应用仓库提供的路由（由 wbstack 渲染占位符）
   └─ 其余                       → 404 JSON
 
@@ -55,7 +56,37 @@ nginx 基础模板提供两个 upstream：
 
 路由片段可以自行声明 `auth_request` 子请求到 `edge_helper_upstream`，并注入 helper 返回的头。
 
-### 3.2 edge-helper 钩子：`EDGE_HOOKS_FILE`
+### 3.2 服务清单：`SERVICES_FILE`
+
+`SERVICES_FILE`（默认 `$WB_STATE_DIR/services.json`，不存在视为空清单）是 JSON 格式的服务目录：
+
+```json
+{
+  "services": [
+    {
+      "name": "jupyter",
+      "title": "Jupyter Lab",
+      "path": "/jupyter/",
+      "upstream": "127.0.0.1:8888",
+      "websocket": true,
+      "health": {"type": "http", "url": "http://127.0.0.1:8888/api/status"},
+      "auth": {"hook": "/_internal/jupyter-auth"}
+    }
+  ]
+}
+```
+
+- 必填 `name`、`path`、`upstream`；`title` 默认 `name`，`websocket` 默认 `false`，`health`/`auth` 可选。
+- `wbstack render` 为每个服务生成 `rendered-services.d/<name>.conf`（前缀 `location <path>`、`proxy_pass`、
+  `Host`/`X-Forwarded-*`；`websocket` 为真时透传 `Upgrade`/`Connection`），并写入
+  `$WB_STATE_DIR/services-index.json` 作为工作台入口列表。
+- `auth.hook` 生成 `auth_request`；若该钩子在 `EDGE_HOOKS_FILE` 中声明且没有手写同名 location，
+  渲染器会自动生成 `rendered-services.d/_hooks.conf` 中的 edge-helper 内部 location。
+- 手写 `ROUTES_DIR/*.conf` 与生成路由同时存在并一起参与重复 location 检查；生成的片段也计入配置哈希。
+- 渲染前校验：JSON 与字段类型、重复 `name`、重复路径（忽略末尾 `/`）、重复上游端口；错误信息包含
+  清单路径、`services[i]` 与相关服务名。校验/`nginx -t` 失败不影响运行中的 nginx。
+
+### 3.3 edge-helper 钩子：`EDGE_HOOKS_FILE`
 
 JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通用钩子：
 
@@ -117,7 +148,8 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 ## 5. 配置版本、热加载与状态
 
 - 渲染结果由 `bin/wbstack` 计算 SHA-256 版本号，覆盖 nginx 实际加载的文件集：
-  `nginx.conf`、root conf（`ROOT_CONF_FILE` 或内置默认）、`rendered-routes.d/*.conf`。
+  `nginx.conf`、root conf（`ROOT_CONF_FILE` 或内置默认）、`rendered-routes.d/*.conf`、
+  `rendered-services.d/*.conf`。
 - 模板在 `/sw.js` 与 `/healthz` 上带 `add_header X-WB-Config "@@CONFIG_HASH@@" always;`；
   nginx 加载后响应头即“生效版本”。
 - `wbstack reload`：渲染 → `nginx -t` → 发送 SIGHUP → 轮询 `/sw.js` 的 `X-WB-Config` 直到等于新版本 →
@@ -128,7 +160,7 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
   （如 `SANDBOX_HOST` 决定 cookie 名）。
 - 状态文件 `WB_STATE_DIR/status.json`：`config_file`、`config_hash`、`rendered_at`、`applied_at`、
   `reload`（最近结果/耗时/错误）、`pids` 等，不含 token 或环境变量值；`wbstack health` 输出更多实时字段。
-- `nginx -t` 报错里的渲染路径/行号会映射回源文件（`edge/nginx.conf.tmpl` 或 `ROUTES_DIR/<name>`）。
+- `nginx -t` 报错里的渲染路径/行号会映射回源文件（`edge/nginx.conf.tmpl`、`ROUTES_DIR/<name>` 或清单中的服务）。
 
 ## 6. 渲染前检查
 
@@ -138,6 +170,8 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 - 重复 `location`：跨文件、或与基础模板/root conf 的控制面 location（`/healthz`、`/sw.js`、`/__exec`、root `/` 等）冲突。
 - 在 server 上下文中误用的 http/main/events 专用指令（如 `upstream`、`map`、`server`、`worker_processes`）。
 - 花括号不配对、hooks 文件不是合法 JSON。
+- `SERVICES_FILE` 清单错误（JSON/字段/schema、重复名称、重复路径、重复端口、与手写路由或模板的重复
+  location）；错误带清单来源、`services[i]` 与服务名。
 - 警告（非致命）：非 `*.conf` 文件被忽略；`auth_request` 目标没有对应 location 或未在 hooks 文件声明。
 
 最终仍以 `nginx -t` 为准；手写 `routes.d/*.conf` 继续可用。
@@ -159,7 +193,7 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 
 - 本地：`cpu`（核数/负载/cgroup 配额）、`memory`（/proc/meminfo + cgroup 限额）、`disk`、`inodes`、
   `ports`（`ss -lntup`，无 `ss` 时回退 `/proc/net/{tcp,tcp6,udp,udp6}`）、`processes`（nginx/wbexec/edge 状态、
-  RSS、uptime）、`services`（从 `rendered-routes.d` 提取的字面量 `proxy_pass` 上游 TCP 探测）。
+  RSS、uptime）、`services`（从 `rendered-services.d`/`rendered-routes.d` 提取的字面量 `proxy_pass` 上游 TCP 探测）。
 - 网络（可用 `--no-network` 跳过）：`dns`（`getent ahostsv4` 或带超时的 getaddrinfo）、`http`、`https`
   （`WB_DIAG_HTTP_URL` / `WB_DIAG_HTTPS_URL`，带超时）、`easytier`（EasyTier 类接口信息 + 可选
   `WB_EASYTIER_PEER` 的 host:port TCP 或 ICMP 探测）。

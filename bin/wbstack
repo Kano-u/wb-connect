@@ -51,6 +51,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 VERSION = "0.2.0"
 REPO = Path(__file__).resolve().parent.parent
@@ -78,6 +79,7 @@ DEFAULTS = {
     "EDGE_PORT": "3102",
     "EDGE_PUBLIC_HOST": "",
     "EDGE_HOOKS_FILE": "",
+    "SERVICES_FILE": "",
     "ROUTES_DIR": "",
     "ROOT_CONF_FILE": "",
     "SANDBOX_HOST": "localhost",
@@ -199,6 +201,20 @@ def hooks_file(cfg):
     if not p.is_absolute():
         p = (REPO / p).resolve()
     return p
+
+
+def services_file(cfg):
+    raw = (cfg.get("SERVICES_FILE") or "").strip()
+    if not raw:
+        return state_dir(cfg) / "services.json"
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = (REPO / p).resolve()
+    return p
+
+
+def services_index_file(cfg):
+    return state_dir(cfg) / "services-index.json"
 
 
 def pid_file(cfg, name):
@@ -619,6 +635,294 @@ def read_routes(routes_src):
     return files, warnings
 
 
+SERVICE_FIELDS = {"name", "title", "path", "upstream", "websocket", "health", "auth"}
+HEALTH_FIELDS = {"type", "url"}
+AUTH_FIELDS = {"hook"}
+SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+UPSTREAM_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+
+
+def valid_manifest_path(value, allow_root=True):
+    if not isinstance(value, str) or not value.startswith("/"):
+        return False
+    if not allow_root and value == "/":
+        return False
+    for ch in value:
+        if ch.isspace() or not ch.isprintable() or ch in ';{}"\'\\#$?':
+            return False
+    return True
+
+
+def parse_manifest_upstream(value):
+    text = value.strip()
+    if not text or any(ch.isspace() for ch in text):
+        raise ValueError("invalid upstream %r: expected host:port" % value)
+    candidate = text if "://" in text else "http://" + text
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("invalid upstream %r: %s" % (value, exc))
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("invalid upstream %r: scheme must be http or https" % value)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("invalid upstream %r: userinfo is not allowed" % value)
+    host = parsed.hostname
+    if not host:
+        raise ValueError("invalid upstream %r: missing host" % value)
+    if not (is_ip(host) or UPSTREAM_HOST_RE.match(host)):
+        raise ValueError("invalid upstream %r: invalid host %r" % (value, host))
+    if port is None:
+        raise ValueError("invalid upstream %r: port is required" % value)
+    if not (1 <= port <= 65535):
+        raise ValueError("invalid upstream %r: port out of range" % value)
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("invalid upstream %r: path/query/fragment is not allowed" % value)
+    netloc = ("[%s]:%d" % (host, port)) if ":" in host else ("%s:%d" % (host, port))
+    return {"scheme": scheme, "host": host, "port": port,
+            "netloc": netloc, "url": "%s://%s" % (scheme, netloc)}
+
+
+def load_services_manifest(cfg):
+    """Load and validate SERVICES_FILE; return (services, source_label)."""
+    path = services_file(cfg)
+    explicit = bool((cfg.get("SERVICES_FILE") or "").strip())
+    if not path.exists():
+        if explicit:
+            raise ConfigError("services manifest not found: %s" % path)
+        return [], str(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError("cannot read services manifest %s: %s" % (path, exc))
+    source = str(path)
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise ConfigError("services manifest is not valid JSON: %s: %s" % (source, exc))
+    if not isinstance(data, dict):
+        raise ConfigError('services manifest %s must be a JSON object with a "services" list' % source)
+
+    errors = []
+    unknown_top = sorted(set(data) - {"services"})
+    if unknown_top:
+        errors.append('%s: unknown top-level field(s): %s (allowed: "services")'
+                      % (source, ", ".join(unknown_top)))
+    entries = data.get("services", [])
+    if not isinstance(entries, list):
+        errors.append('%s: "services" must be a list' % source)
+        entries = []
+
+    services = []
+    for index, item in enumerate(entries):
+        where = "%s: services[%d]" % (source, index)
+        if not isinstance(item, dict):
+            errors.append("%s: service entry must be an object" % where)
+            continue
+        item_errors = []
+        unknown = sorted(set(item) - SERVICE_FIELDS)
+        if unknown:
+            item_errors.append("%s: unknown field(s): %s (allowed: %s)"
+                               % (where, ", ".join(unknown), ", ".join(sorted(SERVICE_FIELDS))))
+
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            item_errors.append('%s: missing required field "name" (non-empty string)' % where)
+            name = None
+        elif not SERVICE_NAME_RE.match(name):
+            item_errors.append('%s: invalid service name %r (use letters, digits, ".", "_" or "-")'
+                               % (where, name))
+
+        title = item.get("title", name)
+        if not isinstance(title, str) or not title.strip():
+            item_errors.append('%s: "title" must be a non-empty string' % where)
+            title = None
+        else:
+            title = title.strip()
+
+        path_value = item.get("path")
+        if not isinstance(path_value, str) or not path_value:
+            item_errors.append('%s: missing required field "path"' % where)
+            path_value = None
+        elif not valid_manifest_path(path_value, allow_root=False):
+            item_errors.append('%s: invalid path %r (must be an absolute URL path other than "/")'
+                               % (where, path_value))
+
+        upstream = item.get("upstream")
+        parsed_upstream = None
+        if not isinstance(upstream, str) or not upstream.strip():
+            item_errors.append('%s: missing required field "upstream" (host:port)' % where)
+        else:
+            try:
+                parsed_upstream = parse_manifest_upstream(upstream)
+            except ValueError as exc:
+                item_errors.append("%s: %s" % (where, exc))
+
+        websocket = item.get("websocket", False)
+        if not isinstance(websocket, bool):
+            item_errors.append('%s: "websocket" must be true or false' % where)
+
+        health = None
+        if "health" in item and item["health"] is not None:
+            health_value = item["health"]
+            if not isinstance(health_value, dict):
+                item_errors.append('%s: "health" must be an object' % where)
+            else:
+                unknown_health = sorted(set(health_value) - HEALTH_FIELDS)
+                if unknown_health:
+                    item_errors.append("%s: health has unknown field(s): %s (allowed: %s)"
+                                       % (where, ", ".join(unknown_health), ", ".join(sorted(HEALTH_FIELDS))))
+                h_type = health_value.get("type")
+                if not isinstance(h_type, str) or not h_type.strip():
+                    item_errors.append('%s: health.type is required' % where)
+                elif h_type.strip().lower() != "http":
+                    item_errors.append("%s: unsupported health type %r (supported: http)"
+                                       % (where, h_type))
+                else:
+                    h_url = health_value.get("url")
+                    if not isinstance(h_url, str) or not h_url.strip() or any(ch.isspace() for ch in h_url.strip()):
+                        item_errors.append('%s: health.url is required for type "http"' % where)
+                    else:
+                        try:
+                            parsed_health = urlsplit(h_url.strip())
+                        except ValueError:
+                            parsed_health = None
+                        if (parsed_health is None
+                                or parsed_health.scheme.lower() not in ("http", "https")
+                                or not parsed_health.hostname):
+                            item_errors.append('%s: invalid health.url %r' % (where, h_url))
+                        else:
+                            health = {"type": "http", "url": h_url.strip()}
+
+        auth = None
+        if "auth" in item and item["auth"] is not None:
+            auth_value = item["auth"]
+            if not isinstance(auth_value, dict):
+                item_errors.append('%s: "auth" must be an object' % where)
+            else:
+                unknown_auth = sorted(set(auth_value) - AUTH_FIELDS)
+                if unknown_auth:
+                    item_errors.append("%s: auth has unknown field(s): %s (allowed: %s)"
+                                       % (where, ", ".join(unknown_auth), ", ".join(sorted(AUTH_FIELDS))))
+                hook = auth_value.get("hook")
+                if not isinstance(hook, str) or not hook:
+                    item_errors.append('%s: auth.hook is required' % where)
+                elif not valid_manifest_path(hook, allow_root=False):
+                    item_errors.append('%s: invalid auth.hook %r (must be an absolute path)' % (where, hook))
+                else:
+                    auth = {"hook": hook}
+
+        if item_errors:
+            errors.extend(item_errors)
+            continue
+        services.append({
+            "_index": index,
+            "name": name,
+            "title": title,
+            "path": path_value,
+            "upstream": upstream.strip(),
+            "scheme": parsed_upstream["scheme"],
+            "port": parsed_upstream["port"],
+            "proxy_url": parsed_upstream["url"],
+            "websocket": websocket,
+            "health": health,
+            "auth": auth,
+        })
+
+    seen_names, seen_paths, seen_ports = {}, {}, {}
+    for svc in services:
+        index, name = svc["_index"], svc["name"]
+        if name in seen_names:
+            other_index, other_name = seen_names[name]
+            errors.append('%s: duplicate service name "%s" (services[%d] and services[%d])'
+                          % (source, name, other_index, index))
+        else:
+            seen_names[name] = (index, name)
+
+        path_key = svc["path"].rstrip("/") or "/"
+        if path_key in seen_paths:
+            other_index, other_path, other_name = seen_paths[path_key]
+            errors.append('%s: duplicate path between service "%s" (services[%d], %r) and service "%s" (services[%d], %r)'
+                          % (source, other_name, other_index, other_path,
+                             name, index, svc["path"]))
+        else:
+            seen_paths[path_key] = (index, svc["path"], name)
+
+        port = svc["port"]
+        if port in seen_ports:
+            other_index, other_upstream, other_name = seen_ports[port]
+            errors.append('%s: duplicate upstream port %d between service "%s" (services[%d], %s) and service "%s" (services[%d], %s)'
+                          % (source, port, other_name, other_index, other_upstream,
+                             name, index, svc["upstream"]))
+        else:
+            seen_ports[port] = (index, svc["upstream"], name)
+
+    if errors:
+        raise ConfigError("\n".join(dict.fromkeys(errors)))
+    return services, source
+
+
+def render_service_route(svc, public_scheme):
+    lines = [
+        "# Generated by wbstack from the service manifest; do not edit.",
+        "# service: %s" % svc["name"],
+        "location %s {" % svc["path"],
+    ]
+    if svc.get("auth"):
+        lines.append("    auth_request %s;" % svc["auth"]["hook"])
+    lines.extend([
+        "    proxy_pass %s;" % svc["proxy_url"],
+        "    proxy_http_version 1.1;",
+    ])
+    if svc.get("websocket"):
+        lines.extend([
+            "    proxy_set_header Upgrade $http_upgrade;",
+            "    proxy_set_header Connection $connection_upgrade;",
+        ])
+    else:
+        lines.append('    proxy_set_header Connection "";')
+    lines.extend([
+        "    proxy_set_header Host $host;",
+        "    proxy_set_header X-Real-IP $remote_addr;",
+        "    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+        "    proxy_set_header X-Forwarded-Proto %s;" % public_scheme,
+        "}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_hook_location(hook):
+    return "\n".join([
+        "# Generated from EDGE_HOOKS_FILE for a service manifest auth hook.",
+        "location = %s {" % hook,
+        "    internal;",
+        "    proxy_pass http://edge_helper_upstream%s;" % hook,
+        "    proxy_http_version 1.1;",
+        '    proxy_set_header Connection "";',
+        "    proxy_pass_request_body off;",
+        '    proxy_set_header Content-Length "";',
+        "    proxy_set_header Host $host;",
+        "    proxy_set_header X-Original-URI $request_uri;",
+        "}",
+        "",
+    ])
+
+
+def service_entry(svc):
+    return {
+        "name": svc["name"],
+        "title": svc["title"],
+        "path": svc["path"],
+        "upstream": svc["upstream"],
+        "websocket": svc["websocket"],
+        "health": svc["health"],
+        "auth": svc["auth"],
+        "route": "rendered-services.d/%s.conf" % svc["name"],
+    }
+
+
 def load_hooks_for_lint(cfg):
     path = hooks_file(cfg)
     if not path.exists():
@@ -694,7 +998,8 @@ class Rendered:
     """A rendered config set: files keyed by path relative to the state dir."""
 
     def __init__(self, files, digest, warnings, routes_dir, conf, route_meta,
-                 template_map, routes_src):
+                 template_map, routes_src, services_dir=None, service_meta=None,
+                 services=None, services_source=None):
         self.files = files
         self.digest = digest
         self.warnings = warnings
@@ -703,6 +1008,10 @@ class Rendered:
         self.route_meta = route_meta
         self.template_map = template_map
         self.routes_src = routes_src
+        self.services_dir = services_dir
+        self.service_meta = service_meta or {}
+        self.services = services or []
+        self.services_source = services_source
 
     def source_location(self, path, line):
         if path == self.conf:
@@ -711,6 +1020,10 @@ class Rendered:
             meta = self.route_meta.get(path.name)
             if meta:
                 return "%s:%d" % (meta[0], map_line(meta[1], line))
+        if self.services_dir is not None and path.parent == self.services_dir:
+            meta = self.service_meta.get(path.name)
+            if meta:
+                return "%s (generated line %d)" % (meta, line)
         return None
 
 
@@ -770,6 +1083,7 @@ def build_config(cfg):
         root_rel = "root-default.conf"
 
     rendered_dir = state / "rendered-routes.d"
+    services_rendered_dir = state / "rendered-services.d"
     tmp_dir = state / "nginx-tmp"
     sw_dst = state / "sw.js"
     replacements = {
@@ -779,6 +1093,7 @@ def build_config(cfg):
         "TMP_DIR": str(tmp_dir),
         "SW_JS_PATH": str(sw_dst),
         "ROUTES_DIR": str(rendered_dir),
+        "SERVICES_DIR": str(services_rendered_dir),
         "WB_BIND": cfg["WB_BIND"],
         "WB_PORT": cfg["WB_PORT"],
         "WB_CONTROL_HOST": cfg["WB_CONTROL_BIND"],
@@ -814,10 +1129,44 @@ def build_config(cfg):
         errors.append("%s:%d: %s" % (root_label, root_scan["error_line"], root_scan["error"]))
 
     hooks, hooks_label = load_hooks_for_lint(cfg)
+    services, services_source = load_services_manifest(cfg)
+
+    existing_locations = set()
+    for scan in [template_scan, root_scan] + [item[1] for item in snippets]:
+        for loc in scan["locations"]:
+            existing_locations.add(loc["name"])
+
+    services_out, service_meta, service_snippets = {}, {}, []
+    for svc in services:
+        text = render_service_route(svc, cfg["PUBLIC_SCHEME"])
+        label = '%s (service "%s")' % (services_source, svc["name"])
+        services_out["rendered-services.d/%s.conf" % svc["name"]] = text
+        service_meta["%s.conf" % svc["name"]] = label
+        service_snippets.append((label, text))
+
+    needed_hooks = []
+    for svc in services:
+        hook = (svc.get("auth") or {}).get("hook")
+        if hook and hook not in needed_hooks:
+            needed_hooks.append(hook)
+    auto_hooks = [hook for hook in needed_hooks
+                  if hook in hooks and hook not in existing_locations]
+    if auto_hooks:
+        text = "\n".join(render_hook_location(hook) for hook in auto_hooks)
+        label = "%s (auto hook locations)" % services_source
+        services_out["rendered-services.d/_hooks.conf"] = text
+        service_meta["_hooks.conf"] = label
+        service_snippets.append((label, text))
+
+    lint_snippets_input = (
+        [(root_label, root_scan, None)]
+        + snippets
+        + [(label, scan_nginx(text), None) for label, text in service_snippets]
+    )
     include_depth = template_include_depth(template_scan, rendered_dir)
     lint_errors, lint_warnings = lint_snippets(
         template_scan, include_depth, "edge/nginx.conf.tmpl", template_map,
-        [(root_label, root_scan, None)] + snippets, hooks, hooks_label,
+        lint_snippets_input, hooks, hooks_label,
     )
     errors.extend(lint_errors)
     warnings.extend(lint_warnings)
@@ -825,6 +1174,7 @@ def build_config(cfg):
         raise ConfigError("\n".join(dict.fromkeys(errors)))
 
     hash_files = dict(routes_out)
+    hash_files.update(services_out)
     hash_files["nginx.conf"] = template_rendered
     hash_files[root_rel or "root.conf"] = root_text
     digest = config_digest(hash_files)
@@ -833,11 +1183,14 @@ def build_config(cfg):
         raise ConfigError("edge/nginx.conf.tmpl must contain @@%s@@ (configuration version header)"
                           % CONFIG_HASH_KEY)
     files = dict(routes_out)
+    files.update(services_out)
     files["nginx.conf"] = template_rendered.replace(CONFIG_HASH_PLACEHOLDER, digest)
     if root_rel:
         files[root_rel] = root_text
     return Rendered(files, digest, warnings, rendered_dir, state / "nginx.conf",
-                    route_meta, template_map, routes_src)
+                    route_meta, template_map, routes_src,
+                    services_dir=services_rendered_dir, service_meta=service_meta,
+                    services=services, services_source=services_source)
 
 
 def write_text_if_changed(path, text):
@@ -874,12 +1227,23 @@ def render(cfg):
     for old in built.routes_dir.glob("*.conf"):
         if "rendered-routes.d/%s" % old.name not in built.files:
             old.unlink()
+    if built.services_dir is not None:
+        built.services_dir.mkdir(parents=True, exist_ok=True)
+        for old in built.services_dir.glob("*.conf"):
+            if "rendered-services.d/%s" % old.name not in built.files:
+                old.unlink()
     ensure_hooks_file(cfg)
     tmp = state / "nginx-tmp"
     for sub in ("body", "proxy", "fastcgi", "uwsgi", "scgi"):
         (tmp / sub).mkdir(parents=True, exist_ok=True)
     for rel in sorted(built.files):
         write_text_if_changed(state / rel, built.files[rel])
+    write_json_atomic(services_index_file(cfg), {
+        "schema": 1,
+        "config_hash": built.digest,
+        "source": built.services_source,
+        "services": [service_entry(svc) for svc in built.services],
+    })
     sw_dst = state / "sw.js"
     try:
         unchanged = sw_dst.read_bytes() == SW_SRC.read_bytes()
@@ -1630,11 +1994,26 @@ def tcp_probe(addr, timeout):
 
 
 def diag_services(cfg, timeout):
-    routes_dir = state_dir(cfg) / "rendered-routes.d"
-    if not routes_dir.is_dir():
-        routes_dir = resolve_dir(cfg, "ROUTES_DIR", "routes.d")
+    dirs = []
+    for candidate in (state_dir(cfg) / "rendered-services.d",
+                      state_dir(cfg) / "rendered-routes.d"):
+        if candidate.is_dir():
+            dirs.append(candidate)
+    if not dirs:
+        for candidate in (resolve_dir(cfg, "ROUTES_DIR", "routes.d"),):
+            if candidate.is_dir():
+                dirs.append(candidate)
+    merged = {}
+    for directory in dirs:
+        for item in route_upstreams(directory):
+            entry = merged.setdefault(item["upstream"],
+                                      {"upstream": item["upstream"], "routes": []})
+            for name in item["routes"]:
+                if name not in entry["routes"]:
+                    entry["routes"].append(name)
     upstreams = []
-    for item in route_upstreams(routes_dir):
+    for key in sorted(merged):
+        item = merged[key]
         entry = {"upstream": item["upstream"], "routes": item["routes"]}
         entry.update(tcp_probe(item["upstream"], timeout))
         upstreams.append(entry)

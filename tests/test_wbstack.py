@@ -350,6 +350,227 @@ class DiagnosticsTests(StackFixture):
         ])
 
 
+class ServiceManifestTests(StackFixture):
+    def write_manifest(self, services):
+        path = self.tmp / "services.json"
+        path.write_text(json.dumps({"services": services}, indent=2), encoding="utf-8")
+        self.cfg["SERVICES_FILE"] = str(path)
+        return path
+
+    def test_manifest_generates_routes_entries_and_keeps_manual_routes(self):
+        self.write_route("manual.conf", "location /manual/ { proxy_pass http://127.0.0.1:8080/; }\n")
+        self.hooks.write_text(json.dumps({
+            "hooks": {"/_internal/jupyter-auth": {"type": "cookie-login", "token_file": "/tmp/token"}}
+        }), encoding="utf-8")
+        manifest = self.write_manifest([
+            {
+                "name": "jupyter",
+                "title": "Jupyter Lab",
+                "path": "/jupyter/",
+                "upstream": "127.0.0.1:8888",
+                "websocket": True,
+                "health": {"type": "http", "url": "http://127.0.0.1:8888/api/status"},
+                "auth": {"hook": "/_internal/jupyter-auth"},
+            },
+            {
+                "name": "notes",
+                "title": "Notes",
+                "path": "/notes/",
+                "upstream": "http://localhost:9999",
+            },
+        ])
+
+        built = wbstack.render(self.cfg)
+        jupyter = built.files["rendered-services.d/jupyter.conf"]
+        self.assertIn("location /jupyter/ {", jupyter)
+        self.assertIn("auth_request /_internal/jupyter-auth;", jupyter)
+        self.assertIn("proxy_pass http://127.0.0.1:8888;", jupyter)
+        self.assertIn("proxy_set_header Upgrade $http_upgrade;", jupyter)
+        self.assertIn("proxy_set_header Connection $connection_upgrade;", jupyter)
+        self.assertIn("proxy_set_header X-Forwarded-Proto https;", jupyter)
+        self.assertNotIn("Upgrade", built.files["rendered-services.d/notes.conf"])
+        self.assertIn('proxy_set_header Connection "";', built.files["rendered-services.d/notes.conf"])
+        self.assertIn("proxy_pass http://localhost:9999;", built.files["rendered-services.d/notes.conf"])
+
+        hooks_conf = built.files["rendered-services.d/_hooks.conf"]
+        self.assertIn("location = /_internal/jupyter-auth {", hooks_conf)
+        self.assertIn("proxy_pass http://edge_helper_upstream/_internal/jupyter-auth;", hooks_conf)
+
+        # Handwritten routes remain rendered alongside manifest routes.
+        self.assertIn("rendered-routes.d/manual.conf", built.files)
+        self.assertIn("include %s/*.conf;" % built.services_dir, built.files["nginx.conf"])
+        self.assertIn("include %s/*.conf;" % built.routes_dir, built.files["nginx.conf"])
+        self.assertTrue((self.state / "rendered-services.d" / "jupyter.conf").exists())
+        self.assertTrue((self.state / "rendered-routes.d" / "manual.conf").exists())
+
+        index = json.loads((self.state / "services-index.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["schema"], 1)
+        self.assertEqual(index["config_hash"], built.digest)
+        self.assertEqual(index["source"], str(manifest))
+        self.assertEqual([item["name"] for item in index["services"]], ["jupyter", "notes"])
+        entry = index["services"][0]
+        self.assertEqual(entry["title"], "Jupyter Lab")
+        self.assertEqual(entry["path"], "/jupyter/")
+        self.assertEqual(entry["upstream"], "127.0.0.1:8888")
+        self.assertIs(entry["websocket"], True)
+        self.assertEqual(entry["health"], {"type": "http", "url": "http://127.0.0.1:8888/api/status"})
+        self.assertEqual(entry["auth"], {"hook": "/_internal/jupyter-auth"})
+        self.assertEqual(entry["route"], "rendered-services.d/jupyter.conf")
+        self.assertEqual(index["services"][1]["title"], "Notes")
+        self.assertIsNone(index["services"][1]["health"])
+        self.assertIsNone(index["services"][1]["auth"])
+
+        # Config version changes with the manifest and stale generated routes are removed.
+        manifest.write_text(json.dumps({"services": [{
+            "name": "notes", "path": "/notes/", "upstream": "http://localhost:9999",
+        }]}), encoding="utf-8")
+        rebuilt = wbstack.render(self.cfg)
+        self.assertNotEqual(built.digest, rebuilt.digest)
+        self.assertNotIn("rendered-services.d/jupyter.conf", rebuilt.files)
+        self.assertFalse((self.state / "rendered-services.d" / "jupyter.conf").exists())
+        self.assertFalse((self.state / "rendered-services.d" / "_hooks.conf").exists())
+
+    def test_manifest_null_optional_fields_and_ipv6_upstream(self):
+        self.write_manifest([
+            {"name": "v6", "path": "/v6/", "upstream": "[::1]:9000",
+             "title": "IPv6", "websocket": False, "health": None, "auth": None},
+        ])
+        built = self.build()
+        self.assertIn("proxy_pass http://[::1]:9000;", built.files["rendered-services.d/v6.conf"])
+        self.assertEqual(built.services[0]["title"], "IPv6")
+
+    def test_manifest_absent_is_allowed_and_writes_empty_index(self):
+        built = wbstack.render(self.cfg)
+        self.assertFalse(any(name.startswith("rendered-services.d/") for name in built.files))
+        index = json.loads((self.state / "services-index.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["services"], [])
+        self.assertEqual(index["config_hash"], built.digest)
+
+        missing = self.tmp / "missing-services.json"
+        self.cfg["SERVICES_FILE"] = str(missing)
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        self.assertIn("services manifest not found", str(ctx.exception))
+        self.assertIn(str(missing), str(ctx.exception))
+
+    def test_existing_handwritten_hook_location_is_not_regenerated(self):
+        self.write_route(
+            "login.conf",
+            "location = /_internal/login {\n    internal;\n"
+            "    proxy_pass http://edge_helper_upstream/_internal/login;\n}\n",
+        )
+        self.hooks.write_text(json.dumps({
+            "hooks": {"/_internal/login": {"type": "cookie-login", "token_file": "/tmp/t"}}
+        }), encoding="utf-8")
+        self.write_manifest([
+            {"name": "app", "path": "/app/", "upstream": "127.0.0.1:8080",
+             "auth": {"hook": "/_internal/login"}},
+        ])
+        built = self.build()
+        self.assertNotIn("rendered-services.d/_hooks.conf", built.files)
+        self.assertIn("auth_request /_internal/login;", built.files["rendered-services.d/app.conf"])
+
+    def test_manifest_location_conflict_with_handwritten_route_names_both(self):
+        self.write_route("app.conf", "location /app/ { return 200 manual; }\n")
+        manifest = self.write_manifest([
+            {"name": "app", "path": "/app/", "upstream": "127.0.0.1:8080"},
+        ])
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn('duplicate location "/app/"', message)
+        self.assertIn('service "app"', message)
+        self.assertIn(str(manifest), message)
+        self.assertIn("app.conf", message)
+
+    def test_duplicate_names_rejected_with_source_and_services(self):
+        manifest = self.write_manifest([
+            {"name": "app", "path": "/one/", "upstream": "127.0.0.1:8001"},
+            {"name": "app", "path": "/two/", "upstream": "127.0.0.1:8002"},
+        ])
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn(str(manifest), message)
+        self.assertIn('duplicate service name "app"', message)
+        self.assertIn("services[0]", message)
+        self.assertIn("services[1]", message)
+
+    def test_duplicate_paths_rejected_including_trailing_slash_variant(self):
+        manifest = self.write_manifest([
+            {"name": "alpha", "path": "/app/", "upstream": "127.0.0.1:8001"},
+            {"name": "beta", "path": "/app", "upstream": "127.0.0.1:8002"},
+        ])
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn(str(manifest), message)
+        self.assertIn("duplicate path", message)
+        self.assertIn('service "alpha"', message)
+        self.assertIn('service "beta"', message)
+
+    def test_duplicate_upstream_ports_rejected_across_hosts(self):
+        manifest = self.write_manifest([
+            {"name": "first", "path": "/first/", "upstream": "127.0.0.1:8888"},
+            {"name": "second", "path": "/second/", "upstream": "127.0.0.2:8888"},
+        ])
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn(str(manifest), message)
+        self.assertIn("duplicate upstream port 8888", message)
+        self.assertIn('service "first"', message)
+        self.assertIn('service "second"', message)
+
+    def test_manifest_validation_errors_name_source_and_entry(self):
+        path = self.tmp / "services.json"
+        path.write_text("{not json", encoding="utf-8")
+        self.cfg["SERVICES_FILE"] = str(path)
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        self.assertIn("not valid JSON", str(ctx.exception))
+        self.assertIn(str(path), str(ctx.exception))
+
+        path.write_text(json.dumps({"services": [
+            {"name": "bad name", "title": "", "path": "relative",
+             "upstream": "127.0.0.1", "websocket": "yes", "extra": 1,
+             "health": {"type": "tcp", "url": "x"},
+             "auth": {"hook": "no-slash"}},
+            "not-an-object",
+            {"name": "ok", "path": "/", "upstream": "ftp://localhost:21/path"},
+        ]}), encoding="utf-8")
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn(str(path), message)
+        self.assertIn("services[0]", message)
+        for needle in (
+            "invalid service name", "title", "invalid path", "port is required",
+            "websocket", "unknown field", "unsupported health type", "auth.hook",
+            "must be an object", "scheme must be http or https",
+        ):
+            self.assertIn(needle, message)
+        self.assertIn("services[1]", message)
+        self.assertIn("services[2]", message)
+
+    def test_unknown_top_level_and_health_url_validation(self):
+        path = self.tmp / "services.json"
+        path.write_text(json.dumps({
+            "service": [],
+            "services": [{
+                "name": "web", "path": "/web/", "upstream": "127.0.0.1:8080",
+                "health": {"type": "HTTP", "url": "not-a-url"},
+            }],
+        }), encoding="utf-8")
+        self.cfg["SERVICES_FILE"] = str(path)
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn("unknown top-level field", message)
+        self.assertIn("unknown top-level field(s): service", message)
+        self.assertIn("invalid health.url", message)
+
+
 class HelpTests(unittest.TestCase):
     def test_help_distinguishes_start_reload_restart(self):
         result = subprocess.run(
