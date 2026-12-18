@@ -21,6 +21,7 @@
 nginx（唯一公网端口，数据面）
   ├─ /                          → 127.0.0.1:3101  wbexec 状态 JSON
   ├─ /__exec /exec              → 127.0.0.1:3101  wbexec 命令执行
+  ├─ /__jobs /jobs              → 127.0.0.1:3101  wbexec 异步任务
   ├─ /__upload /upload          → 127.0.0.1:3101  wbexec 上传
   ├─ /__download /download      → 127.0.0.1:3101  wbexec 下载
   ├─ /healthz                   → 127.0.0.1:3101  wbexec 健康检查
@@ -70,9 +71,22 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 ## 4. 数据面行为
 
 - `/sw.js` 固定返回自销毁 worker（清 cache + unregister），防止根作用域 Service Worker 劫持应用路由。
-- 控制面 nginx 不缓冲请求；应用路由片段按需设置 `proxy_buffering off`、长超时、WebSocket upgrade。
+- 控制面 nginx 不缓冲请求；`/__jobs` 路由关闭代理缓冲并放宽读写超时；应用路由片段按需设置
+  `proxy_buffering off`、长超时、WebSocket upgrade。
 - 分享网关会改写 `Host`。需要外部 Host 的上游应在路由片段里把 `Host`/`X-Forwarded-Host` 明确设为
   `@@SANDBOX_HOST@@`（例如 dsh 的 Origin 校验），不要直接透传 `$host`。
+
+### 4.1 异步任务（B1）
+
+- `POST/GET /__jobs`、`GET /__jobs/<id>`、`GET /__jobs/<id>/logs`、`POST /__jobs/<id>/cancel`，
+  以及预留的 `GET /__jobs/<id>/artifacts`（B4 前返回空列表）。
+- 每个任务一个目录：`WB_JOBS_DIR/<id>/meta.json`（原子写入）和 `output.log`（完整合并日志）。
+  默认 `WB_JOBS_DIR=$WB_STATE_DIR/jobs`。
+- 进程内按 `WB_MAX_JOBS` 限制并发，超出排队；`WB_JOB_RETENTION` 限制保留的已结束任务数。
+- 取消/超时复用进程组清理逻辑；`timeout` 默认 `WB_JOB_TIMEOUT`、上限 `WB_JOB_MAX_TIMEOUT`，
+  与同步 `/__exec` 的超时配置分开。
+- 重启后已完成任务可读；遗留的 `queued`/`running` 元数据标记为 `unknown`，不自动续跑。
+- 列表/详情不返回请求 `env`；`env` 仅传给子进程，不落盘。
 
 ## 5. 配置版本、热加载与状态
 

@@ -4,7 +4,7 @@
 
 | 命令 | 作用 | 默认监听 |
 | --- | --- | --- |
-| `cmd/wbexec` | 通用控制面：`/__exec`、`/__upload`、`/__download`、`/healthz`、状态 JSON | `WB_BIND:WB_PORT`（wbstack 下为 `127.0.0.1:3101`） |
+| `cmd/wbexec` | 通用控制面：`/__exec`、`/__jobs`、`/__upload`、`/__download`、`/healthz`、状态 JSON | `WB_BIND:WB_PORT`（wbstack 下为 `127.0.0.1:3101`） |
 | `cmd/edge-helper` | nginx `auth_request` 内部 helper：按 `EDGE_HOOKS_FILE` 执行可配置钩子 | `EDGE_BIND:EDGE_PORT`（默认 `127.0.0.1:3102`） |
 
 两者都**不代理业务流量**；业务路由由应用仓库以 `ROUTES_DIR/*.conf` 提供，由 nginx 直接转发到上游。
@@ -76,7 +76,12 @@ python3 tests/smoke_stack.py
 | `WB_MAX_OUTPUT` | `262144` | stdout/stderr 每路最大返回字节数 |
 | `WB_MAX_BODY` | `1048576` | 请求体上限（`/__exec` JSON） |
 | `WB_MAX_UPLOAD` | `67108864` | `/__upload` 单文件上限（默认 64 MiB） |
-| `WB_EXEC_TOKEN` | 空 | 非空时要求 `X-Exec-Token` 请求头 |
+| `WB_JOBS_DIR` | `$WB_STATE_DIR/jobs` 或 `<workdir>/.wbexec-jobs` | 异步任务目录：每个任务一个子目录，含 `meta.json` 与 `output.log` |
+| `WB_MAX_JOBS` | `4` | 同时运行的异步任务数，超出进入 `queued` |
+| `WB_JOB_TIMEOUT` | `3600` | 异步任务默认超时（秒） |
+| `WB_JOB_MAX_TIMEOUT` | `86400` | 异步任务允许指定的最大超时（秒） |
+| `WB_JOB_RETENTION` | `100` | 保留的已结束任务数量（按创建时间清理最旧的，含其目录） |
+| `WB_EXEC_TOKEN` | 空 | 非空时要求 `X-Exec-Token` 请求头（同样适用于 `/__jobs*`） |
 | `WB_LOG_FILE` | 空 | 非空时日志追加写入该文件（wbstack 设为 `<state>/wbexec.log`），收到 `SIGUSR1` 后重开（日志轮转） |
 
 ### 路由
@@ -87,11 +92,23 @@ python3 tests/smoke_stack.py
 | `POST /__exec`、`POST /exec` | JSON `{cmd, cwd?, timeout?, env?}` → `{ok, exit_code, stdout, stderr, timed_out, truncated, cwd, duration_ms}` |
 | `POST /__upload`、`POST /upload` | 请求体为文件原始字节，`?path=<remote>`；临时文件 + 原子替换 |
 | `GET /__download`、`GET /download` | `?path=<remote>`，流式返回文件；支持 `HEAD` |
+| `POST /__jobs`、`POST /jobs` | JSON `{cmd, cwd?, timeout?, env?}` → 立即返回 `{ok, id, status: "queued"}` |
+| `GET /__jobs`、`GET /jobs` | `{ok, jobs, count}`，按创建时间倒序；不返回 `env` |
+| `GET /__jobs/<id>` | 任务详情（状态、退出码、起止时间、cwd、输出路径等）；不返回 `env` |
+| `GET /__jobs/<id>/logs` | `text/plain`，完整合并日志（stdout+stderr），支持 `HEAD`/Range |
+| `POST /__jobs/<id>/cancel` | 取消 `queued` 或 `running` 任务；运行中会杀掉整个进程组并等待收尾 |
+| `GET /__jobs/<id>/artifacts` | 第一版固定返回 `{ok, id, artifacts: []}`（产物在阶段 B4 实现） |
 
 实现要点：
 
 - 命令在独立进程组运行；超时用 `SIGKILL` 杀整个进程组，返回 `exit_code: 124`、`timed_out: true`。
 - stdout/stderr 落到临时文件后按上限读取，避免内存无界增长。
+- 异步任务复用同一套进程组/超时清理逻辑；状态为 `queued`、`running`、`succeeded`、`failed`、
+  `timed_out`、`cancelled`、`unknown`。`meta.json` 用临时文件 + rename 原子写入。
+- 任务输出完整写入 `<WB_JOBS_DIR>/<id>/output.log`，不受 `WB_MAX_OUTPUT` 截断限制；请求的 `env`
+  不写入元数据，也不会出现在列表/详情响应中。
+- 服务重启后已完成任务的元数据和日志仍可读取；启动时发现遗留的 `queued`/`running` 任务会改为
+  `unknown`（带 `finished_at` 与错误说明），不会假装恢复执行。正常关闭会取消排队任务并终止运行中任务的进程组。
 - 路径经 `filepath.Abs` 解析；相对路径基于 `Workdir`。当前**不做沙箱/jail 限制**（服务本身即远程 shell）。
 - `/__download` 用 `http.ServeContent` 流式发送并设置 `Content-Disposition`。
 - 上传在目标同目录创建临时文件，写完后 `rename` 原子替换；请求缺 `Content-Length` 或超限返回 4xx/413。

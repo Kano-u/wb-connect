@@ -27,6 +27,11 @@ type Config struct {
 	MaxBody        int64
 	MaxUpload      int64
 	Token          string
+	JobsDir        string
+	JobTimeout     time.Duration
+	JobMaxTimeout  time.Duration
+	MaxJobs        int
+	JobRetention   int
 }
 
 // ListenAddr returns the host:port for http.Server.
@@ -46,6 +51,11 @@ func LoadConfig() Config {
 		MaxBody:        int64(envInt("WB_MAX_BODY", 1024*1024)),
 		MaxUpload:      int64(envInt("WB_MAX_UPLOAD", 64*1024*1024)),
 		Token:          envString("WB_EXEC_TOKEN", ""),
+		JobsDir:        envString("WB_JOBS_DIR", ""),
+		JobTimeout:     time.Duration(envFloat("WB_JOB_TIMEOUT", 3600) * float64(time.Second)),
+		JobMaxTimeout:  time.Duration(envFloat("WB_JOB_MAX_TIMEOUT", 86400) * float64(time.Second)),
+		MaxJobs:        envInt("WB_MAX_JOBS", 4),
+		JobRetention:   envInt("WB_JOB_RETENTION", 100),
 	}
 	if cfg.Workdir == "" {
 		if fi, err := os.Stat("/workspace"); err == nil && fi.IsDir() {
@@ -64,6 +74,16 @@ func LoadConfig() Config {
 	cfg.Workdir = filepath.Clean(cfg.Workdir)
 	if cfg.MaxTimeout < cfg.DefaultTimeout {
 		cfg.MaxTimeout = cfg.DefaultTimeout
+	}
+	if cfg.JobsDir == "" {
+		if stateDir := envString("WB_STATE_DIR", ""); stateDir != "" {
+			cfg.JobsDir = filepath.Join(stateDir, "jobs")
+		} else {
+			cfg.JobsDir = filepath.Join(cfg.Workdir, ".wbexec-jobs")
+		}
+	}
+	if cfg.JobMaxTimeout < cfg.JobTimeout {
+		cfg.JobMaxTimeout = cfg.JobTimeout
 	}
 	if cfg.Shell == "" {
 		for _, candidate := range []string{"/bin/bash", "/usr/bin/bash", "/bin/sh"} {

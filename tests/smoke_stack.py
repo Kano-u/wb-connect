@@ -94,6 +94,77 @@ def wait_for(predicate, timeout=3.0):
     return False
 
 
+def phase_b1_jobs(tmp, request):
+    """B1: async job API through nginx."""
+    secret = "job-secret-value-913"
+    status, _, data = request(
+        "/__jobs", "POST", {"Content-Type": "application/json"},
+        json.dumps({
+            "cmd": "printf job-start-; sleep 0.2; printf job-end",
+            "env": {"JOB_SECRET": secret},
+        }).encode(),
+    )
+    expect(status == 200, "create job failed: %s %s" % (status, data))
+    created = json.loads(data)
+    expect(created["ok"] is True and created["id"].startswith("job-") and created["status"] == "queued",
+           "unexpected create job response: %s" % created)
+    job_id = created["id"]
+
+    deadline = time.monotonic() + 5.0
+    status, _, data = request("/__jobs/" + job_id)
+    while time.monotonic() < deadline:
+        if status == 200 and json.loads(data).get("status") in ("succeeded", "failed", "timed_out", "cancelled"):
+            break
+        time.sleep(0.05)
+        status, _, data = request("/__jobs/" + job_id)
+    else:
+        raise AssertionError("job did not finish: %s %s" % (status, data))
+    detail = json.loads(data)
+    expect(status == 200 and detail["status"] == "succeeded" and detail["exit_code"] == 0,
+           "job detail wrong: %s" % detail)
+    expect(detail["cwd"] == str(tmp) and detail["started_at"] and detail["finished_at"],
+           "job metadata incomplete: %s" % detail)
+    expect(detail["output_path"].startswith(str(tmp / "state" / "jobs")),
+           "job output path not under state/jobs: %s" % detail["output_path"])
+    status, _, data = request("/__jobs/" + job_id + "/logs")
+    expect(status == 200 and data == b"job-start-job-end", "job logs wrong: %s %r" % (status, data))
+
+    status, _, data = request("/__jobs")
+    listing = json.loads(data)
+    expect(status == 200 and any(job["id"] == job_id for job in listing["jobs"]),
+           "job missing from list: %s" % listing)
+    expect(secret.encode() not in data, "job list leaked request env secret")
+
+    status, _, data = request(
+        "/__jobs", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd": "printf job-fail >&2; exit 9"}).encode(),
+    )
+    failed_id = json.loads(data)["id"]
+    expect(wait_for(lambda: json.loads(request("/__jobs/" + failed_id)[2]).get("status") == "failed", timeout=5.0),
+           "failing job did not reach failed")
+    status, _, data = request("/__jobs/" + failed_id)
+    failed = json.loads(data)
+    expect(failed["exit_code"] == 9 and failed["timed_out"] is False, "failed job metadata wrong: %s" % failed)
+    status, _, data = request("/__jobs/" + failed_id + "/logs")
+    expect(status == 200 and b"job-fail" in data, "failed job log wrong: %r" % data)
+
+    status, _, data = request(
+        "/__jobs", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd": "exec sleep 30"}).encode(),
+    )
+    cancel_id = json.loads(data)["id"]
+    expect(wait_for(lambda: json.loads(request("/__jobs/" + cancel_id)[2]).get("status") == "running", timeout=5.0),
+           "cancelled job did not start")
+    status, _, data = request("/__jobs/" + cancel_id + "/cancel", "POST", {"Content-Type": "application/json"}, b"")
+    expect(status == 200 and json.loads(data)["status"] == "cancelled",
+           "cancel job failed: %s %s" % (status, data))
+
+    status, _, data = request("/__jobs", "POST", {"Content-Type": "application/json"}, b"{}")
+    expect(status == 400, "job without cmd should be 400: %s %s" % (status, data))
+    status, _, data = request("/__jobs/job-missing")
+    expect(status == 404, "missing job should be 404: %s %s" % (status, data))
+
+
 def phase_a_checks(tmp, routes, stack, request):
     """Phase A: config versions, reload, route lint, log rotation and diagnostics."""
     state = tmp / "state"
@@ -448,6 +519,7 @@ location /api/ {
         status, _, data = request("/does-not-exist")
         expect(status == 404 and json.loads(data)["ok"] is False, "unknown path should 404")
 
+        phase_b1_jobs(tmp, request)
         phase_a_checks(tmp, routes, stack, request)
 
         print("SMOKE OK")

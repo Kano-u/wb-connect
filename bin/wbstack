@@ -88,6 +88,11 @@ DEFAULTS = {
     "WB_EXEC_TOKEN": "",
     "WB_MAX_TIMEOUT": "600",
     "WB_MAX_OUTPUT": "262144",
+    "WB_JOBS_DIR": "",
+    "WB_MAX_JOBS": "4",
+    "WB_JOB_TIMEOUT": "3600",
+    "WB_JOB_MAX_TIMEOUT": "86400",
+    "WB_JOB_RETENTION": "100",
     "WBEXEC_BIN": str(WBEXEC_BIN),
     "EDGE_HELPER_BIN": str(EDGE_BIN),
     "NGINX_BIN": "nginx",
@@ -986,6 +991,16 @@ def start_service(cfg, name, cmd, extra_env, marker):
     return proc.pid
 
 
+def jobs_dir(cfg):
+    raw = (cfg.get("WB_JOBS_DIR") or "").strip()
+    if not raw:
+        return state_dir(cfg) / "jobs"
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = (REPO / path).resolve()
+    return path
+
+
 def start_wbexec(cfg):
     log_path = log_file(cfg, "wbexec")
     env = {
@@ -994,6 +1009,11 @@ def start_wbexec(cfg):
         "WB_WORKDIR": cfg["WB_WORKDIR"],
         "WB_MAX_TIMEOUT": cfg["WB_MAX_TIMEOUT"],
         "WB_MAX_OUTPUT": cfg["WB_MAX_OUTPUT"],
+        "WB_JOBS_DIR": str(jobs_dir(cfg)),
+        "WB_MAX_JOBS": cfg["WB_MAX_JOBS"],
+        "WB_JOB_TIMEOUT": cfg["WB_JOB_TIMEOUT"],
+        "WB_JOB_MAX_TIMEOUT": cfg["WB_JOB_MAX_TIMEOUT"],
+        "WB_JOB_RETENTION": cfg["WB_JOB_RETENTION"],
         "WB_STATE_DIR": str(state_dir(cfg)),
         "WB_LOG_FILE": str(log_path),
     }

@@ -8,7 +8,7 @@ WorkBuddy 云端沙箱的**通用网络接入层**：一个 nginx 数据面 + �
 ```text
 公网 :3000
   ▼ nginx（唯一公网端口，按配置渲染 routes.d）
-  ├─ 控制面 /__exec、/__upload、/__download、/healthz → Go wbexec :3101
+  ├─ 控制面 /__exec、/__jobs、/__upload、/__download、/healthz → Go wbexec :3101
   ├─ /sw.js → 自销毁 Service Worker
   ├─ /_internal/<hook> → Go edge-helper :3102（cookie-login / json-header 钩子）
   └─ 业务路由（ROUTES_DIR/*.conf，占位符 @@KEY@@ 从 wb.env 渲染）
@@ -19,7 +19,7 @@ WorkBuddy 云端沙箱的**通用网络接入层**：一个 nginx 数据面 + �
 | `bin/wbstack` | 渲染 nginx 配置 + 路由片段、启动/看护 nginx/wbexec/edge-helper、热加载、日志轮转与诊断（render/start/reload/stop/restart/status/health/diagnostics/logs/rotate-logs/check） |
 | `connect/` | Go 模块 `connect`：`cmd/wbexec`、`cmd/edge-helper`、`internal/wbexec`、`internal/edge`、`internal/logfile` |
 | `edge/` | `nginx.conf.tmpl`、`sw.js` 模板 |
-| `client/wbexec.py` | 控制接口本地客户端（执行/上传/下载） |
+| `client/wbexec.py` | 控制接口本地客户端（执行/上传/下载；异步任务直接调用 `/__jobs`） |
 | `scripts/build-go.sh` | 构建 Go 二进制到 `connect/bin/` |
 | `scripts/bootstrap.sh` | 通用首次部署：安装 nginx、写配置、构建、启动 |
 | `tests/smoke_stack.py` | WSL/Linux 冒烟测试（真实起 nginx + 双 Go 服务） |
@@ -68,6 +68,30 @@ python3 bin/wbstack --config <env> rotate-logs     # 手动轮转日志（start 
 WorkBuddy 部署后在拿到分享链接前可能还不知道 `SANDBOX_HOST`，`bootstrap.sh` 会先用 `localhost` 生成配置；
 拿到真实域名后修改 `/workspace/etc/wb.env` 的 `SANDBOX_HOST` 并执行 `wbstack restart` 即可。
 
+## 异步任务（B1）
+
+长任务（编译、模型处理、长时间下载）使用 `/__jobs`，同步 `/__exec` 行为保持不变：
+
+```bash
+# 创建任务（立即返回 queued）
+curl -sS "$BASE/__jobs" -H 'Content-Type: application/json' \
+  -d '{"cmd":"make build","cwd":"/workspace/project","timeout":3600}'
+# => {"ok":true,"id":"job-...","status":"queued"}
+
+curl -sS "$BASE/__jobs/<id>"           # 状态/退出码/起止时间/输出路径
+curl -sS "$BASE/__jobs/<id>/logs"      # 完整合并日志（stdout+stderr）
+curl -sS "$BASE/__jobs"                # 任务列表（不暴露 env）
+curl -sS -X POST "$BASE/__jobs/<id>/cancel"  # 取消 queued/running，杀掉整个进程组
+```
+
+- 每个任务目录 `$WB_JOBS_DIR/<id>/`（默认 `$WB_STATE_DIR/jobs/`）保存 `meta.json` 与 `output.log`。
+- 配置项：`WB_MAX_JOBS`（并发数，默认 4，超出排队）、`WB_JOB_TIMEOUT`（默认 3600s）、
+  `WB_JOB_MAX_TIMEOUT`（默认 86400s）、`WB_JOB_RETENTION`（保留数，默认 100）。
+- 状态：`queued` / `running` / `succeeded` / `failed` / `timed_out` / `cancelled` / `unknown`。
+  服务重启后已完成任务仍可读取；未完成任务启动时标记为 `unknown`，不会自动续跑。
+- 请求里的 `env` 只传给子进程，不写入元数据，也不在列表/详情接口返回。
+- 请求体参数校验复用 `/__exec`；`WB_EXEC_TOKEN` 同样保护 `/__jobs*`。
+
 ## 配置版本与运行状态
 
 - 每次渲染的配置集（`nginx.conf` + root conf + `rendered-routes.d/*.conf`）带一个 SHA-256 版本号；
@@ -111,9 +135,9 @@ python3 -m unittest discover -s tests -v      # wbstack 单元测试（跨平台
 python3 tests/smoke_stack.py
 ```
 
-冒烟测试覆盖：控制面 exec/upload/download、`/sw.js`、钩子与令牌轮换、路由前缀剥离、WebSocket 升级头、
-未知路径 404，以及 `reload` 生效与失败保留旧配置、配置版本头、`PENDING` 状态、重复路由拒绝、
-日志轮转与重开、`diagnostics`。
+冒烟测试覆盖：控制面 exec/upload/download、异步任务创建/查询/取消/失败/日志、`/sw.js`、钩子与令牌轮换、
+路由前缀剥离、WebSocket 升级头、未知路径 404，以及 `reload` 生效与失败保留旧配置、配置版本头、`PENDING` 状态、
+重复路由拒绝、日志轮转与重开、`diagnostics`。
 
 ## 安全说明
 

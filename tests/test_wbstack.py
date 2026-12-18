@@ -107,6 +107,13 @@ class RenderAndHashTests(StackFixture):
         built = self.build()
         self.assertIn("127.0.0.1:8080", built.files["rendered-routes.d/bad.conf"])
 
+    def test_jobs_dir_defaults_to_state_and_allows_override(self):
+        self.assertEqual(wbstack.jobs_dir(self.cfg), self.state / "jobs")
+        self.cfg["WB_JOBS_DIR"] = "custom/jobs"
+        self.assertEqual(wbstack.jobs_dir(self.cfg), (REPO / "custom/jobs").resolve())
+        self.cfg["WB_JOBS_DIR"] = str(self.tmp / "jobs2")
+        self.assertEqual(wbstack.jobs_dir(self.cfg), self.tmp / "jobs2")
+
     def test_config_hash_placeholder_rejected_in_routes(self):
         self.write_route("a.conf", "location /a/ { return 200 @@CONFIG_HASH@@; }\n")
         with self.assertRaises(wbstack.ConfigError) as ctx:

@@ -52,6 +52,91 @@ func mergeEnv(extra map[string]string) []string {
 	return out
 }
 
+func shellCommand(shell, command, cwd string, envExtra map[string]string) *exec.Cmd {
+	cmd := exec.Command(shell, "-lc", command)
+	cmd.Dir = cwd
+	cmd.Env = mergeEnv(envExtra)
+	cmd.Stdin = nil
+	configureProcessGroup(cmd)
+	return cmd
+}
+
+type processWait struct {
+	ExitCode  int
+	TimedOut  bool
+	Cancelled bool
+	WaitErr   error
+}
+
+func waitAfterKill(cmd *exec.Cmd, waitCh <-chan error) error {
+	select {
+	case err := <-waitCh:
+		return err
+	case <-time.After(5 * time.Second):
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		return <-waitCh
+	}
+}
+
+// waitCommand waits for a started command, killing the process group on
+// timeout or cancellation. It is shared by synchronous /__exec and async jobs.
+func waitCommand(cmd *exec.Cmd, timeout time.Duration, cancel <-chan struct{}) processWait {
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+
+	cancelled := false
+	if cancel != nil {
+		select {
+		case <-cancel:
+			cancelled = true
+		default:
+		}
+	}
+	var waitErr error
+	timedOut := false
+	if cancelled {
+		killProcessTree(cmd)
+		waitErr = waitAfterKill(cmd, waitCh)
+	} else {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case waitErr = <-waitCh:
+		case <-timer.C:
+			timedOut = true
+			killProcessTree(cmd)
+			waitErr = waitAfterKill(cmd, waitCh)
+		case <-cancel:
+			cancelled = true
+			killProcessTree(cmd)
+			waitErr = waitAfterKill(cmd, waitCh)
+		}
+	}
+
+	exitCode := 0
+	if timedOut {
+		exitCode = 124
+	} else if cmd.ProcessState != nil {
+		exitCode = processExitCode(cmd.ProcessState)
+	} else if waitErr != nil {
+		exitCode = 1
+	}
+	if exitCode < 0 {
+		exitCode = 128 + -exitCode
+	}
+	if exitCode > 255 {
+		exitCode = 255
+	}
+	return processWait{
+		ExitCode:  exitCode,
+		TimedOut:  timedOut,
+		Cancelled: cancelled,
+		WaitErr:   waitErr,
+	}
+}
+
 func readLimited(file *os.File, limit int64) (string, bool, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return "", false, err
@@ -88,53 +173,18 @@ func (s *Server) runCommand(command, cwd string, timeout time.Duration, envExtra
 	}()
 
 	started := time.Now()
-	timedOut := false
-	cmd := exec.Command(s.cfg.Shell, "-lc", command)
-	cmd.Dir = cwd
-	cmd.Env = mergeEnv(envExtra)
-	cmd.Stdin = nil
+	cmd := shellCommand(s.cfg.Shell, command, cwd, envExtra)
 	cmd.Stdout = outFile
 	cmd.Stderr = errFile
-	configureProcessGroup(cmd)
-
 	if err := cmd.Start(); err != nil {
 		return execResult{}, apiErr(500, "failed to start shell: %v", err)
 	}
 
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	var waitErr error
-	select {
-	case waitErr = <-waitCh:
-	case <-timer.C:
-		timedOut = true
-		killProcessTree(cmd)
-		select {
-		case waitErr = <-waitCh:
-		case <-time.After(5 * time.Second):
-			_ = cmd.Process.Kill()
-			waitErr = <-waitCh
-		}
-	}
-
-	exitCode := 0
-	if timedOut {
-		exitCode = 124
-	} else if cmd.ProcessState != nil {
-		exitCode = processExitCode(cmd.ProcessState)
-	} else if waitErr != nil {
-		exitCode = 1
-	}
-	if exitCode < 0 {
-		exitCode = 128 + -exitCode
-	}
-	if !timedOut && waitErr != nil && cmd.ProcessState == nil {
+	outcome := waitCommand(cmd, timeout, nil)
+	if !outcome.TimedOut && outcome.WaitErr != nil && cmd.ProcessState == nil {
 		var exitErr *exec.ExitError
-		if !errors.As(waitErr, &exitErr) {
-			return execResult{}, apiErr(500, "command failed to run: %v", waitErr)
+		if !errors.As(outcome.WaitErr, &exitErr) {
+			return execResult{}, apiErr(500, "command failed to run: %v", outcome.WaitErr)
 		}
 	}
 
@@ -146,15 +196,12 @@ func (s *Server) runCommand(command, cwd string, timeout time.Duration, envExtra
 	if err != nil {
 		return execResult{}, err
 	}
-	if exitCode > 255 {
-		exitCode = 255
-	}
 	return execResult{
-		OK:        !timedOut && exitCode == 0,
-		ExitCode:  exitCode,
+		OK:        !outcome.TimedOut && outcome.ExitCode == 0,
+		ExitCode:  outcome.ExitCode,
 		Stdout:    stdout,
 		Stderr:    stderr,
-		TimedOut:  timedOut,
+		TimedOut:  outcome.TimedOut,
 		Truncated: truncationInfo{Stdout: stdoutTruncated, Stderr: stderrTruncated},
 		Cwd:       cwd,
 		Duration:  time.Since(started).Milliseconds(),

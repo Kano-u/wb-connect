@@ -34,6 +34,7 @@ type Server struct {
 	cfg   Config
 	start time.Time
 	log   *slog.Logger
+	jobs  *jobManager
 }
 
 // NewServer validates the configuration and returns a ready handler.
@@ -44,10 +45,45 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 	if fi, err := os.Stat(cfg.Workdir); err != nil || !fi.IsDir() {
 		return nil, fmt.Errorf("workdir is not a directory: %s", cfg.Workdir)
 	}
+	if cfg.JobTimeout <= 0 {
+		cfg.JobTimeout = time.Hour
+	}
+	if cfg.JobMaxTimeout < cfg.JobTimeout {
+		cfg.JobMaxTimeout = cfg.JobTimeout
+	}
+	if cfg.MaxJobs <= 0 {
+		cfg.MaxJobs = 4
+	}
+	if cfg.JobRetention <= 0 {
+		cfg.JobRetention = 100
+	}
+	if cfg.JobsDir == "" {
+		if stateDir := strings.TrimSpace(os.Getenv("WB_STATE_DIR")); stateDir != "" {
+			cfg.JobsDir = filepath.Join(stateDir, "jobs")
+		} else {
+			cfg.JobsDir = filepath.Join(cfg.Workdir, ".wbexec-jobs")
+		}
+	}
+	absJobsDir, err := filepath.Abs(cfg.JobsDir)
+	if err != nil {
+		return nil, fmt.Errorf("invalid jobs directory: %w", err)
+	}
+	cfg.JobsDir = absJobsDir
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{cfg: cfg, start: time.Now(), log: logger}, nil
+	jobs, err := newJobManager(cfg, logger)
+	if err != nil {
+		return nil, err
+	}
+	return &Server{cfg: cfg, start: time.Now(), log: logger, jobs: jobs}, nil
+}
+
+// Close stops queued jobs and terminates running job process groups.
+func (s *Server) Close() {
+	if s.jobs != nil {
+		s.jobs.close()
+	}
 }
 
 type statusWriter struct {
@@ -101,6 +137,10 @@ func cleanPath(p string) string {
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	path := cleanPath(r.URL.Path)
+	if isJobsPath(path) {
+		s.routeJobs(w, r, path)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		switch path {
@@ -113,18 +153,22 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 				"exec":     "/__exec",
 				"upload":   "/__upload?path=<remote>",
 				"download": "/__download?path=<remote>",
+				"jobs":     "/__jobs",
 				"health":   "/healthz",
 			})
 		case "/healthz":
 			s.sendJSON(w, r, http.StatusOK, map[string]any{
-				"ok":               true,
-				"service":          Service,
-				"version":          Version,
-				"uptime_s":         int(time.Since(s.start).Seconds()),
-				"default_cwd":      s.cfg.Workdir,
-				"max_timeout_s":    s.cfg.MaxTimeout.Seconds(),
-				"max_output_bytes": s.cfg.MaxOutput,
-				"max_upload_bytes": s.cfg.MaxUpload,
+				"ok":                true,
+				"service":           Service,
+				"version":           Version,
+				"uptime_s":          int(time.Since(s.start).Seconds()),
+				"default_cwd":       s.cfg.Workdir,
+				"max_timeout_s":     s.cfg.MaxTimeout.Seconds(),
+				"max_output_bytes":  s.cfg.MaxOutput,
+				"max_upload_bytes":  s.cfg.MaxUpload,
+				"max_jobs":          s.cfg.MaxJobs,
+				"job_retention":     s.cfg.JobRetention,
+				"job_max_timeout_s": s.cfg.JobMaxTimeout.Seconds(),
 			})
 		case "/__download", "/download":
 			if err := s.checkToken(r); err != nil {
@@ -389,6 +433,10 @@ type execRequest struct {
 }
 
 func parseExecRequest(raw []byte, cfg Config) (execRequest, error) {
+	return parseCommandRequest(raw, cfg.DefaultTimeout, cfg.MaxTimeout)
+}
+
+func parseCommandRequest(raw []byte, defaultTimeout, maxTimeout time.Duration) (execRequest, error) {
 	var top map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if err := dec.Decode(&top); err != nil {
@@ -397,7 +445,7 @@ func parseExecRequest(raw []byte, cfg Config) (execRequest, error) {
 	if top == nil {
 		return execRequest{}, apiErr(http.StatusBadRequest, "JSON body must be an object")
 	}
-	req := execRequest{Timeout: cfg.DefaultTimeout.Seconds()}
+	req := execRequest{Timeout: defaultTimeout.Seconds()}
 
 	if v, ok := top["cmd"]; !ok {
 		return req, apiErr(http.StatusBadRequest, "'cmd' must be a non-empty string")
@@ -425,8 +473,8 @@ func parseExecRequest(raw []byte, cfg Config) (execRequest, error) {
 		if err := json.Unmarshal(v, &timeout); err != nil || timeout <= 0 {
 			return req, apiErr(http.StatusBadRequest, "'timeout' must be a positive number of seconds")
 		}
-		if timeout > cfg.MaxTimeout.Seconds() {
-			return req, apiErr(http.StatusBadRequest, "'timeout' exceeds max %g seconds", cfg.MaxTimeout.Seconds())
+		if timeout > maxTimeout.Seconds() {
+			return req, apiErr(http.StatusBadRequest, "'timeout' exceeds max %g seconds", maxTimeout.Seconds())
 		}
 		req.Timeout = timeout
 	}
@@ -454,10 +502,7 @@ func parseExecRequest(raw []byte, cfg Config) (execRequest, error) {
 	return req, nil
 }
 
-func (s *Server) handleExec(r *http.Request) (any, error) {
-	if err := s.checkToken(r); err != nil {
-		return nil, err
-	}
+func (s *Server) readBody(r *http.Request) ([]byte, error) {
 	length, err := s.requireContentLength(r, false)
 	if err != nil {
 		return nil, err
@@ -468,6 +513,17 @@ func (s *Server) handleExec(r *http.Request) (any, error) {
 	raw := make([]byte, length)
 	if _, err := io.ReadFull(r.Body, raw); err != nil {
 		return nil, apiErr(http.StatusBadRequest, "request body truncated: %v", err)
+	}
+	return raw, nil
+}
+
+func (s *Server) handleExec(r *http.Request) (any, error) {
+	if err := s.checkToken(r); err != nil {
+		return nil, err
+	}
+	raw, err := s.readBody(r)
+	if err != nil {
+		return nil, err
 	}
 	req, err := parseExecRequest(raw, s.cfg)
 	if err != nil {

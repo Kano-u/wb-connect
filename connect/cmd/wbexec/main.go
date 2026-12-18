@@ -8,9 +8,10 @@
 //	POST /__exec        {"cmd": "...", "cwd": "...", "timeout": 120, "env": {...}}
 //	POST /__upload?path=<remote>
 //	GET  /__download?path=<remote>
+//	POST /__jobs        immutable async job API (create/list/detail/logs/cancel)
 //
-// Aliases without the "__" prefix (/exec, /upload, /download) are supported as
-// well. All behaviour is controlled by WB_* environment variables; see
+// Aliases without the "__" prefix (/exec, /upload, /download, /jobs) are
+// supported as well. All behaviour is controlled by WB_* environment variables; see
 // internal/wbexec/config.go.
 //
 // When WB_LOG_FILE is set, logs are appended to that file instead of stderr
@@ -45,6 +46,7 @@ func main() {
 		logger.Error("init failed", "err", err)
 		os.Exit(1)
 	}
+	defer srv.Close()
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr(),
