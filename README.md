@@ -96,6 +96,43 @@ curl -sS -X POST "$BASE/__jobs/<id>/cancel"  # 取消 queued/running，杀掉整
   `event: end` 后关闭。客户端断开或读得慢不会停止任务，也不会丢日志。
 - 请求体参数校验复用 `/__exec`；`WB_EXEC_TOKEN` 同样保护 `/__jobs*`。
 
+## 服务清单（C1）
+
+除了手写 `ROUTES_DIR/*.conf`，可以用 JSON 服务清单声明 HTTP 服务。清单路径由 `SERVICES_FILE` 配置，
+默认 `$WB_STATE_DIR/services.json`（不存在时视为空清单）；修改后执行 `wbstack reload` 即可生效：
+
+```json
+{
+  "services": [
+    {
+      "name": "jupyter",
+      "title": "Jupyter Lab",
+      "path": "/jupyter/",
+      "upstream": "127.0.0.1:8888",
+      "websocket": true,
+      "health": {"type": "http", "url": "http://127.0.0.1:8888/api/status"},
+      "auth": {"hook": "/_internal/jupyter-auth"}
+    }
+  ]
+}
+```
+
+- 必填字段：`name`（字母或数字开头，可含 `._-`）、`path`（绝对路径且不为 `/`）、`upstream`
+  （`host:port`，可带 `http://`/`https://` 前缀，端口必填）。可选：`title`（默认 `name`）、
+  `websocket`（布尔，默认 `false`）、`health`、`auth`。
+- `health` 目前支持 `{"type": "http", "url": "http://.../..."}`；C5 会扩展其他检查类型。
+- `auth.hook`（可选）生成 `auth_request <hook>;`；如果该路径已在 `EDGE_HOOKS_FILE` 声明且没有手写
+  同名 location，还会自动生成对应的 edge-helper 内部 location（已有手写 location 时不重复生成）。
+- 渲染生成 `$WB_STATE_DIR/rendered-services.d/<name>.conf`（nginx 路由片段，含 `proxy_pass`、`Host`/
+  `X-Forwarded-*` 头，`websocket: true` 时透传 `Upgrade`/`Connection`）以及
+  `$WB_STATE_DIR/services-index.json`（工作台入口列表：`name/title/path/upstream/websocket/health/auth/route`
+  与配置哈希，供后续工作台使用）。
+- 手写 `routes.d/*.conf` 继续保留并同时渲染；重复 location 在渲染前报错。
+- 渲染前校验清单：JSON/字段错误、重复 `name`、重复路径（忽略末尾 `/` 差异）、重复上游端口都会报错，
+  错误信息包含清单来源、`services[i]` 和相关服务名；校验失败不会改动已渲染配置或运行中的 nginx。
+- 配置哈希覆盖生成的 `rendered-services.d/*.conf`，修改清单即产生新的 `X-WB-Config` 版本；`nginx -t`
+  报错会映射回清单中的服务来源。
+
 ## 配置版本与运行状态
 
 - 每次渲染的配置集（`nginx.conf` + root conf + `rendered-routes.d/*.conf`）带一个 SHA-256 版本号；
@@ -140,8 +177,8 @@ python3 tests/smoke_stack.py
 ```
 
 冒烟测试覆盖：控制面 exec/upload/download、异步任务创建/查询/取消/失败/日志、`/sw.js`、钩子与令牌轮换、
-路由前缀剥离、WebSocket 升级头、未知路径 404，以及 `reload` 生效与失败保留旧配置、配置版本头、`PENDING` 状态、
-重复路由拒绝、日志轮转与重开、`diagnostics`。
+路由前缀剥离、WebSocket 升级头、未知路径 404、`reload` 生效与失败保留旧配置、配置版本头、`PENDING` 状态、
+重复路由拒绝、日志轮转与重开、`diagnostics`，以及服务清单生成路由/入口列表、与手写路由共存和清单校验报错。
 
 ## 安全说明
 
