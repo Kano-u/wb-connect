@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Unit tests for bin/wbstack (cross-platform; nginx is not required).
+
+Run from the repository root:
+
+    python3 -m unittest discover -s tests -v
+"""
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def load_wbstack():
+    loader = importlib.machinery.SourceFileLoader("wbstack", str(REPO / "bin" / "wbstack"))
+    spec = importlib.util.spec_from_loader("wbstack", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+wbstack = load_wbstack()
+
+
+class StackFixture(unittest.TestCase):
+    """Isolated config, routes dir and state dir for each test."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="wbstack-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.routes = self.tmp / "routes.d"
+        self.routes.mkdir()
+        self.state = self.tmp / "state"
+        self.hooks = self.tmp / "hooks.json"
+        self.hooks.write_text(json.dumps({"hooks": {}}), encoding="utf-8")
+        self.cfg_path = self.tmp / "wb.env"
+        self.cfg_path.write_text(
+            "\n".join([
+                "WB_BIND=127.0.0.1",
+                "WB_PORT=39000",
+                "WB_STATE_DIR=%s" % self.state,
+                "ROUTES_DIR=%s" % self.routes,
+                "EDGE_HOOKS_FILE=%s" % self.hooks,
+                "SANDBOX_HOST=test.example",
+                "WB_WORKDIR=%s" % self.tmp,
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.cfg = wbstack.load_config(str(self.cfg_path))
+
+    def write_route(self, name, text):
+        (self.routes / name).write_text(text, encoding="utf-8")
+
+    def build(self):
+        return wbstack.build_config(self.cfg)
+
+
+class RenderAndHashTests(StackFixture):
+    def test_hash_is_stable_and_covers_routes(self):
+        self.write_route("app.conf", "location /app/ { proxy_pass http://127.0.0.1:8080/; }\n")
+        first = self.build()
+        second = self.build()
+        self.assertRegex(first.digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(first.digest, second.digest)
+        self.assertIn('add_header X-WB-Config "%s" always;' % first.digest, first.files["nginx.conf"])
+        self.assertIn("rendered-routes.d/app.conf", first.files)
+        self.assertIn("root-default.conf", first.files)
+
+        self.write_route("app.conf", "location /app/ { proxy_pass http://127.0.0.1:8081/; }\n")
+        third = self.build()
+        self.assertNotEqual(first.digest, third.digest)
+
+    def test_render_writes_state_and_drops_stale_routes(self):
+        self.write_route("a.conf", "location /a/ { proxy_pass http://127.0.0.1:8080/; }\n")
+        built = wbstack.render(self.cfg)
+        self.assertTrue((self.state / "nginx.conf").exists())
+        self.assertTrue((self.state / "rendered-routes.d" / "a.conf").exists())
+        self.assertTrue((self.state / "sw.js").exists())
+        self.assertEqual(wbstack.disk_hash(self.cfg), built.digest)
+        self.assertIsNone(wbstack.effective_hash(self.cfg))
+
+        (self.routes / "a.conf").unlink()
+        wbstack.render(self.cfg)
+        self.assertFalse((self.state / "rendered-routes.d" / "a.conf").exists())
+
+    def test_placeholder_error_names_file_and_line(self):
+        self.write_route("bad.conf", "location /x/ {\n    proxy_pass http://127.0.0.1:@@APP_PORT@@/;\n}\n")
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn("@@APP_PORT@@", message)
+        self.assertIn("bad.conf:2", message)
+
+        self.cfg["APP_PORT"] = "8080"
+        built = self.build()
+        self.assertIn("127.0.0.1:8080", built.files["rendered-routes.d/bad.conf"])
+
+    def test_config_hash_placeholder_rejected_in_routes(self):
+        self.write_route("a.conf", "location /a/ { return 200 @@CONFIG_HASH@@; }\n")
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        self.assertIn("only available", str(ctx.exception))
+
+
+class LintTests(StackFixture):
+    def test_duplicate_locations_across_files_are_rejected(self):
+        self.write_route("a.conf", "location /dup/ { proxy_pass http://127.0.0.1:8080/; }\n")
+        self.write_route("b.conf", "location /dup/ { proxy_pass http://127.0.0.1:8081/; }\n")
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn('duplicate location "/dup/"', message)
+        self.assertIn("a.conf", message)
+        self.assertIn("b.conf", message)
+
+    def test_control_plane_location_cannot_be_overridden(self):
+        self.write_route("a.conf", "location = /healthz { return 200 x; }\n")
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn('duplicate location "/healthz"', message)
+        self.assertIn("edge/nginx.conf.tmpl", message)
+
+    def test_distinct_modifiers_and_nested_locations_are_allowed(self):
+        self.write_route(
+            "a.conf",
+            "location = /api { return 200 x; }\n"
+            "location /api/ { proxy_pass http://127.0.0.1:8080/; }\n"
+            "location /app/ {\n    location /app/inner/ { return 200 y; }\n}\n",
+        )
+        self.build()
+
+    def test_http_only_directive_in_route_is_rejected(self):
+        self.write_route("a.conf", "upstream backend { server 127.0.0.1:8080; }\n")
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn('directive "upstream" is not allowed here', message)
+        self.assertIn("a.conf:1", message)
+
+    def test_unbalanced_braces_are_rejected(self):
+        self.write_route("a.conf", "location /x/ {\n    return 200 ok;\n")
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        self.assertIn("a.conf", str(ctx.exception))
+        self.assertIn('"}"', str(ctx.exception))
+
+    def test_ignored_files_and_undeclared_auth_request_are_warnings(self):
+        self.write_route("app.conf", "location /app/ {\n    auth_request /_internal/login;\n}\n")
+        (self.routes / "app.conf.bak").write_text("x", encoding="utf-8")
+        built = self.build()
+        joined = "\n".join(built.warnings)
+        self.assertIn("app.conf.bak", joined)
+        self.assertIn("auth_request /_internal/login", joined)
+        self.assertIn("not declared in hooks file", joined)
+
+        self.hooks.write_text(json.dumps({
+            "hooks": {"/_internal/login": {"type": "cookie-login", "token_file": "/tmp/x"}}
+        }), encoding="utf-8")
+        self.write_route(
+            "app.conf",
+            "location = /_internal/login {\n    internal;\n"
+            "    proxy_pass http://edge_helper_upstream/_internal/login;\n}\n"
+            "location /app/ {\n    auth_request /_internal/login;\n}\n",
+        )
+        built = self.build()
+        joined = "\n".join(built.warnings)
+        self.assertNotIn("not declared in hooks file", joined)
+        self.assertNotIn("has no matching location", joined)
+
+    def test_invalid_hooks_json_is_rejected(self):
+        self.hooks.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        self.assertIn("hooks file is not valid JSON", str(ctx.exception))
+
+
+class NginxOutputMappingTests(StackFixture):
+    def test_nginx_errors_point_at_source_files(self):
+        self.write_route("app.conf", "location /a/ {\n    proxy_pass http://127.0.0.1:8080/;\n}\n")
+        built = wbstack.render(self.cfg)
+
+        route_output = 'nginx: [emerg] unknown directive "prox_pass" in %s:3' % (
+            built.routes_dir / "app.conf")
+        described = wbstack.describe_nginx_output(route_output, built)
+        self.assertIn("source %s:3" % (self.routes / "app.conf"), described)
+
+        template_output = 'nginx: [emerg] unknown directive "foo" in %s:99' % built.conf
+        described = wbstack.describe_nginx_output(template_output, built)
+        self.assertIn("source edge/nginx.conf.tmpl:99", described)
+
+        unrelated = 'nginx: [emerg] something else in /etc/other.conf:5'
+        self.assertEqual(wbstack.describe_nginx_output(unrelated, built), unrelated)
+
+
+class StatusFileTests(StackFixture):
+    def test_status_file_records_versions_without_secrets(self):
+        self.cfg["WB_EXEC_TOKEN"] = "super-secret-token"
+        built = wbstack.render(self.cfg)
+        wbstack.record_render(self.cfg, built)
+        status_text = (self.state / "status.json").read_text(encoding="utf-8")
+        self.assertNotIn("super-secret-token", status_text)
+        status = json.loads(status_text)
+        self.assertEqual(status["config_hash"], built.digest)
+        self.assertEqual(status["config_file"], str(built.conf))
+        self.assertIn("rendered_at", status)
+
+    def test_health_reports_config_logs_disk_without_environment(self):
+        os.environ["WB_SUPER_SECRET_FOR_TEST"] = "secret-value-xyz"
+        try:
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                wbstack.cmd_health(self.cfg, None)
+        finally:
+            os.environ.pop("WB_SUPER_SECRET_FOR_TEST", None)
+        text = buffer.getvalue()
+        self.assertNotIn("secret-value-xyz", text)
+        data = json.loads(text)
+        for key in ("ok", "pids", "services", "config", "logs", "disk", "system"):
+            self.assertIn(key, data)
+        self.assertEqual(data["services"]["nginx"]["running"], False)
+        self.assertIsNone(data["config"]["hash_effective"])
+        self.assertIn("total_bytes", data["logs"])
+        self.assertIn("filesystems", data["disk"])
+
+    def test_config_state_flags_pending_reload(self):
+        built = wbstack.render(self.cfg)
+        services = {
+            "nginx": {"running": True, "pid": 1, "health": "ok"},
+            "wbexec": {"running": True, "pid": 2, "health": "ok"},
+            "edge": {"running": True, "pid": 3, "health": "ok"},
+        }
+        original = wbstack.effective_hash
+        wbstack.effective_hash = lambda cfg: "0" * 64
+        try:
+            state = wbstack.config_state(self.cfg, services)
+        finally:
+            wbstack.effective_hash = original
+        self.assertTrue(state["pending_reload"])
+        self.assertEqual(state["hash_sources"], built.digest)
+        self.assertEqual(state["hash_disk"], built.digest)
+        self.assertIn("PENDING", wbstack.format_config_line(state))
+
+
+class LogRotationTests(StackFixture):
+    def test_rotate_log_file_skips_small_and_bounds_history(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        path = self.state / "wbexec.log"
+        path.write_bytes(b"x" * 100)
+        self.assertFalse(wbstack.rotate_log_file(path, 1000, 3))
+        self.assertTrue(path.exists())
+        self.assertTrue(path.stat().st_size == 100)
+
+        self.assertTrue(wbstack.rotate_log_file(path, 50, 2))
+        self.assertFalse(path.exists())
+        self.assertTrue(Path(str(path) + ".1").exists())
+
+        for _ in range(5):
+            path.write_bytes(b"y" * 60)
+            self.assertTrue(wbstack.rotate_log_file(path, 50, 2))
+        names = sorted(item.name for item in self.state.iterdir() if item.name.startswith("wbexec.log"))
+        self.assertEqual(names, ["wbexec.log.1", "wbexec.log.2"])
+
+    def test_log_summary_stays_within_limit(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "nginx-access.log").write_bytes(b"a" * 1000)
+        (self.state / "nginx-access.log.1").write_bytes(b"a" * 500)
+        summary = wbstack.log_summary(self.cfg)
+        self.assertEqual(summary["total_bytes"], 1500)
+        self.assertGreater(summary["limit_bytes"], 1500)
+
+
+class DiagnosticsTests(StackFixture):
+    def test_diagnostics_structure_without_network(self):
+        report = wbstack.diagnose(self.cfg, timeout=0.5, include_network=False)
+        for name in ("cpu", "memory", "disk", "inodes", "ports", "processes", "services"):
+            self.assertIn(name, report["checks"])
+            self.assertIn(report["checks"][name]["status"], ("ok", "fail", "skipped"))
+        self.assertNotIn("dns", report["checks"])
+        self.assertIn("summary", report)
+        self.assertIn("elapsed_ms", report)
+
+    def test_diagnostics_network_checks_degrade_gracefully(self):
+        self.cfg["WB_DIAG_HTTP_URL"] = "http://127.0.0.1:1/"
+        self.cfg["WB_DIAG_HTTPS_URL"] = "https://127.0.0.1:1/"
+        self.cfg["WB_DIAG_DNS_HOST"] = "localhost"
+        proxy_names = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+        backup = {name: os.environ.pop(name) for name in proxy_names if name in os.environ}
+        try:
+            report = wbstack.diagnose(self.cfg, timeout=1.0, include_network=True)
+        finally:
+            os.environ.update(backup)
+        for name in ("dns", "http", "https", "easytier"):
+            self.assertIn(name, report["checks"])
+            self.assertIn(report["checks"][name]["status"], ("ok", "fail", "skipped"))
+        self.assertEqual(report["checks"]["http"]["status"], "fail")
+        self.assertIn("error", report["checks"]["http"])
+        self.assertEqual(report["ok"], False)
+
+    def test_diagnostics_does_not_dump_environment(self):
+        os.environ["WB_SUPER_SECRET_FOR_TEST"] = "secret-value-xyz"
+        self.cfg["WB_DIAG_HTTP_URL"] = "http://127.0.0.1:1/"
+        self.cfg["WB_DIAG_HTTPS_URL"] = "https://127.0.0.1:1/"
+        self.cfg["WB_DIAG_DNS_HOST"] = "localhost"
+        try:
+            report = wbstack.diagnose(self.cfg, timeout=0.5, include_network=True)
+        finally:
+            os.environ.pop("WB_SUPER_SECRET_FOR_TEST", None)
+        self.assertNotIn("secret-value-xyz", json.dumps(report))
+
+    def test_tcp_probe_has_timeout(self):
+        started = time.monotonic()
+        result = wbstack.tcp_probe("127.0.0.1:1", 0.5)
+        self.assertIn(result["tcp"], ("refused", "error", "timeout"))
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_route_upstreams_are_extracted(self):
+        self.write_route("app.conf", "\n".join([
+            "location /a/ { proxy_pass http://127.0.0.1:8080/; }",
+            "location /b/ { proxy_pass http://127.0.0.1:8080/; }",
+            "location /c/ { proxy_pass http://wbexec_upstream/; }",
+            "location /d/ { proxy_pass https://10.0.0.5/api; }",
+            "location /e/ { proxy_pass http://[::1]:9000/; }",
+        ]) + "\n")
+        built = wbstack.render(self.cfg)
+        upstreams = wbstack.route_upstreams(built.routes_dir)
+        self.assertEqual(upstreams, [
+            {"upstream": "10.0.0.5:443", "routes": ["app.conf"]},
+            {"upstream": "127.0.0.1:8080", "routes": ["app.conf"]},
+            {"upstream": "[::1]:9000", "routes": ["app.conf"]},
+        ])
+
+
+class HelpTests(unittest.TestCase):
+    def test_help_distinguishes_start_reload_restart(self):
+        result = subprocess.run(
+            [sys.executable, str(REPO / "bin" / "wbstack"), "--help"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for word in ("start", "reload", "restart", "rotate-logs", "diagnostics", "health"):
+            self.assertIn(word, result.stdout)
+        self.assertIn("falls back to start", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

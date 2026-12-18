@@ -16,13 +16,14 @@ WorkBuddy 云端沙箱的**通用网络接入层**：一个 nginx 数据面 + �
 
 | 路径 | 作用 |
 | --- | --- |
-| `bin/wbstack` | 渲染 nginx 配置 + 路由片段、启动/看护 nginx/wbexec/edge-helper（start/stop/restart/status/check/render/logs） |
-| `connect/` | Go 模块 `connect`：`cmd/wbexec`、`cmd/edge-helper`、`internal/wbexec`、`internal/edge` |
+| `bin/wbstack` | 渲染 nginx 配置 + 路由片段、启动/看护 nginx/wbexec/edge-helper、热加载、日志轮转与诊断（render/start/reload/stop/restart/status/health/diagnostics/logs/rotate-logs/check） |
+| `connect/` | Go 模块 `connect`：`cmd/wbexec`、`cmd/edge-helper`、`internal/wbexec`、`internal/edge`、`internal/logfile` |
 | `edge/` | `nginx.conf.tmpl`、`sw.js` 模板 |
 | `client/wbexec.py` | 控制接口本地客户端（执行/上传/下载） |
 | `scripts/build-go.sh` | 构建 Go 二进制到 `connect/bin/` |
 | `scripts/bootstrap.sh` | 通用首次部署：安装 nginx、写配置、构建、启动 |
 | `tests/smoke_stack.py` | WSL/Linux 冒烟测试（真实起 nginx + 双 Go 服务） |
+| `tests/test_wbstack.py` | `bin/wbstack` 单元测试（跨平台，不需要 nginx） |
 | `stack.env.example` | 通用配置模板 |
 | `docs/architecture.md` | 架构、配置、钩子/路由扩展说明 |
 
@@ -43,15 +44,49 @@ bash scripts/boot.sh once
 # 也可手动首次部署（无业务路由）
 SANDBOX_HOST=<sandbox>.app.workbuddy.host PUBLIC_SCHEME=https bash scripts/bootstrap.sh
 
-# 管理
-python3 bin/wbstack --config /workspace/etc/wb.env status
-python3 bin/wbstack --config /workspace/etc/wb.env check
-python3 bin/wbstack --config /workspace/etc/wb.env render
-python3 bin/wbstack --config /workspace/etc/wb.env restart
+# 管理（<env> = /workspace/etc/wb.env）
+python3 bin/wbstack --config <env> status
+python3 bin/wbstack --config <env> health          # 状态 JSON：服务 / 配置版本 / 日志 / 磁盘
+python3 bin/wbstack --config <env> diagnostics     # 诊断 JSON：资源 / 端口 / 进程 / 业务上游 / 网络
+python3 bin/wbstack --config <env> check
+python3 bin/wbstack --config <env> render
+python3 bin/wbstack --config <env> reload          # 校验并热加载 nginx
+python3 bin/wbstack --config <env> restart         # 完整重启（改端口/令牌/服务 env 后使用）
+python3 bin/wbstack --config <env> logs wbexec --lines 80
+python3 bin/wbstack --config <env> rotate-logs     # 手动轮转日志（start 也会自动轮转）
 ```
+
+`start` / `reload` / `restart` 的区别：
+
+- `start`：幂等，启动缺失的进程；nginx 已在运行且配置版本有变化时自动热加载。`boot.sh` 的 30s 看护循环调用的就是它，
+  因此改完 `routes.d` 或模板最多 30s 自动生效（也可以手动 `reload` 立即生效），日志轮转也在这一步自动进行。
+- `reload`：重新渲染 → `nginx -t` 校验 → 向 nginx 发送 SIGHUP 热加载 → 检查公网 `/healthz` 与 `X-WB-Config` 版本头。
+  校验失败不会影响正在运行的 nginx；nginx 未运行时退化为 `start`。不重启 wbexec / edge-helper。
+- `restart`：先停后起。修改端口、`WB_EXEC_TOKEN`，或任何传给 wbexec/edge-helper 的环境变量
+  （例如 `SANDBOX_HOST`，它决定 edge-helper 的 cookie 名）后需要 `restart`。
 
 WorkBuddy 部署后在拿到分享链接前可能还不知道 `SANDBOX_HOST`，`bootstrap.sh` 会先用 `localhost` 生成配置；
 拿到真实域名后修改 `/workspace/etc/wb.env` 的 `SANDBOX_HOST` 并执行 `wbstack restart` 即可。
+
+## 配置版本与运行状态
+
+- 每次渲染的配置集（`nginx.conf` + root conf + `rendered-routes.d/*.conf`）带一个 SHA-256 版本号；
+  nginx 通过 `/sw.js` 与 `/healthz` 响应头 `X-WB-Config` 报告**正在生效**的版本。
+- `wbstack status` 同时显示 `sources`（当前源文件渲染结果）、`disk`（磁盘上的 `nginx.conf`）、
+  `effective`（nginx 实际生效）三个版本号；修改配置但未 reload 时显示 `PENDING`。
+- `WB_STATE_DIR/status.json` 记录配置路径/哈希、最近渲染时间、最近应用时间、最近 reload 结果与 PID
+  （不含 token 或环境变量值）。
+
+## 日志轮转与诊断
+
+- 默认单个日志到 5 MiB 后按 rename 轮转，保留 3 个历史文件（`.1`…`.3`），由 `WB_LOG_MAX_BYTES` /
+  `WB_LOG_KEEP` 调整；nginx 与两个 Go 服务收到 `SIGUSR1` 后重开当前日志文件，进程重启后继续写当前日志。
+- `wbstack status` / `health` 输出日志总大小与状态目录所在文件系统的剩余空间（`WB_DISK_MIN_FREE_MB`
+  为告警阈值，默认 256 MiB）。
+- `wbstack diagnostics` 输出结构化诊断 JSON：CPU/负载、内存/swap、磁盘与 inode、监听端口、
+  nginx/wbexec/edge-helper 进程、路由里的业务上游 TCP 探测、DNS、HTTP/HTTPS 出站、EasyTier 地址。
+  每项独立超时（`WB_DIAG_TIMEOUT`，默认 5s），单项失败不影响整体结果，也不输出环境变量值。
+  `--no-network` 只跑本地检查，`--summary` 输出单行摘要。
 
 ## 接入业务路由
 
@@ -63,6 +98,7 @@ EDGE_HOOKS_FILE=/workspace/workbuddy-exec/services/hooks.json
 ```
 
 - 路由片段支持 `@@KEY@@` 占位符：配置中的任意 `KEY` 都会替换进 `ROUTES_DIR/*.conf`，渲染结果在 `$WB_STATE_DIR/rendered-routes.d/`。
+  渲染前会检查重复 `location`、未知占位符、误用的 http 专用指令等，错误信息带源文件与行号。
 - 钩子文件声明 `/_internal/*` 内部端点，由 edge-helper 实现 `cookie-login` 与 `json-header` 两种类型，字段说明见 `connect/README.md`。
 - 业务路由的 nginx 配置中通过 `auth_request` 调用这些内部端点，并在需要时用 `auth_request_set` 取出上游响应头。
 
@@ -70,9 +106,14 @@ EDGE_HOOKS_FILE=/workspace/workbuddy-exec/services/hooks.json
 
 ```bash
 cd connect && go test ./... && go vet ./...
+python3 -m unittest discover -s tests -v      # wbstack 单元测试（跨平台）
 # WSL 内
 python3 tests/smoke_stack.py
 ```
+
+冒烟测试覆盖：控制面 exec/upload/download、`/sw.js`、钩子与令牌轮换、路由前缀剥离、WebSocket 升级头、
+未知路径 404，以及 `reload` 生效与失败保留旧配置、配置版本头、`PENDING` 状态、重复路由拒绝、
+日志轮转与重开、`diagnostics`。
 
 ## 安全说明
 

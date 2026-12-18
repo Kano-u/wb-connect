@@ -74,22 +74,76 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 - 分享网关会改写 `Host`。需要外部 Host 的上游应在路由片段里把 `Host`/`X-Forwarded-Host` 明确设为
   `@@SANDBOX_HOST@@`（例如 dsh 的 Origin 校验），不要直接透传 `$host`。
 
-## 5. 仓库布局
+## 5. 配置版本、热加载与状态
+
+- 渲染结果由 `bin/wbstack` 计算 SHA-256 版本号，覆盖 nginx 实际加载的文件集：
+  `nginx.conf`、root conf（`ROOT_CONF_FILE` 或内置默认）、`rendered-routes.d/*.conf`。
+- 模板在 `/sw.js` 与 `/healthz` 上带 `add_header X-WB-Config "@@CONFIG_HASH@@" always;`；
+  nginx 加载后响应头即“生效版本”。
+- `wbstack reload`：渲染 → `nginx -t` → 发送 SIGHUP → 轮询 `/sw.js` 的 `X-WB-Config` 直到等于新版本 →
+  公网 `/healthz` 检查。校验失败或 reload 未生效时非零退出，旧配置继续服务；nginx 未运行时退化为 `start`。
+- `wbstack start` 幂等：启动缺失进程；nginx 已在运行且 `X-WB-Config` ≠ 当前渲染版本时执行同样的热加载。
+  `scripts/boot.sh` 每 30s 调用一次 `start`，因此配置变化最多 30s 内自动生效。
+- `restart` 仍用于需要重启进程的场景：端口、`WB_EXEC_TOKEN`、传给 wbexec/edge-helper 的环境变量
+  （如 `SANDBOX_HOST` 决定 cookie 名）。
+- 状态文件 `WB_STATE_DIR/status.json`：`config_file`、`config_hash`、`rendered_at`、`applied_at`、
+  `reload`（最近结果/耗时/错误）、`pids` 等，不含 token 或环境变量值；`wbstack health` 输出更多实时字段。
+- `nginx -t` 报错里的渲染路径/行号会映射回源文件（`edge/nginx.conf.tmpl` 或 `ROUTES_DIR/<name>`）。
+
+## 6. 渲染前检查
+
+`build_config` 在写盘前检查 `ROUTES_DIR/*.conf` 与 root conf 的明显错误，并以 `文件:行` 报告：
+
+- 未替换的 `@@KEY@@` 占位符（提示在配置里补 `KEY=...`）；`@@CONFIG_HASH@@` 仅允许出现在基础模板。
+- 重复 `location`：跨文件、或与基础模板/root conf 的控制面 location（`/healthz`、`/sw.js`、`/__exec`、root `/` 等）冲突。
+- 在 server 上下文中误用的 http/main/events 专用指令（如 `upstream`、`map`、`server`、`worker_processes`）。
+- 花括号不配对、hooks 文件不是合法 JSON。
+- 警告（非致命）：非 `*.conf` 文件被忽略；`auth_request` 目标没有对应 location 或未在 hooks 文件声明。
+
+最终仍以 `nginx -t` 为准；手写 `routes.d/*.conf` 继续可用。
+
+## 7. 日志轮转与磁盘提醒
+
+- 日志：`nginx-access`、`nginx-error`、`wbexec`、`edge`（`$WB_STATE_DIR/<name>.log`）。
+- 达到 `WB_LOG_MAX_BYTES`（默认 5 MiB）后 rename 为 `.1`，历史依次后移，只保留 `WB_LOG_KEEP`（默认 3）个。
+- 轮转后向属主进程发 `SIGUSR1`：nginx 重开日志；wbexec/edge-helper 通过 `internal/logfile` 重开日志文件
+  （`WB_LOG_FILE` / `EDGE_LOG_FILE` 环境变量指定路径）。进程重启后继续写当前日志。
+- 触发时机：每次 `wbstack start`（含 `boot.sh` 看护循环）以及 `wbstack rotate-logs [--force]`，不依赖 systemd/cron。
+- `status` / `health` 输出日志总大小、上限估算与状态目录/工作目录/根文件系统剩余空间；
+  `WB_DISK_MIN_FREE_MB`（默认 256）以下时 `status` 退出码非零并告警。
+
+## 8. 诊断
+
+`wbstack diagnostics [--summary] [--no-network] [--timeout N]` 输出 JSON（`checks` 每项含
+`status: ok|fail|skipped`、`ms`，失败带 `error`）：
+
+- 本地：`cpu`（核数/负载/cgroup 配额）、`memory`（/proc/meminfo + cgroup 限额）、`disk`、`inodes`、
+  `ports`（`ss -lntup`，无 `ss` 时回退 `/proc/net/{tcp,tcp6,udp,udp6}`）、`processes`（nginx/wbexec/edge 状态、
+  RSS、uptime）、`services`（从 `rendered-routes.d` 提取的字面量 `proxy_pass` 上游 TCP 探测）。
+- 网络（可用 `--no-network` 跳过）：`dns`（`getent ahostsv4` 或带超时的 getaddrinfo）、`http`、`https`
+  （`WB_DIAG_HTTP_URL` / `WB_DIAG_HTTPS_URL`，带超时）、`easytier`（EasyTier 类接口信息 + 可选
+  `WB_EASYTIER_PEER` 的 host:port TCP 或 ICMP 探测）。
+- 每项探测独立线程、独立超时（`WB_DIAG_TIMEOUT`）；单项异常只把该项标为 `fail`，不影响其他结果。
+- 不输出环境变量值；只报告设置了哪些代理变量名；URL 中的 userinfo 会被去掉。
+- Windows 开发环境缺少 `/proc`/`ss`/`getent` 时对应项为 `skipped`。
+
+## 9. 仓库布局
 
 | 路径 | 作用 |
 | --- | --- |
-| `connect/` | Go 模块：`cmd/wbexec`、`cmd/edge-helper`、`internal/wbexec`、`internal/edge` |
+| `connect/` | Go 模块：`cmd/wbexec`、`cmd/edge-helper`、`internal/wbexec`、`internal/edge`、`internal/logfile` |
 | `connect/bin/wbexec` | Linux 控制面二进制 |
 | `connect/bin/edge-helper` | 回环鉴权 helper 二进制 |
 | `edge/nginx.conf.tmpl` | nginx 基础模板（不含具体应用） |
 | `edge/sw.js` | `/sw.js` 自销毁 worker |
-| `bin/wbstack` | 渲染配置、管理 wbexec/edge-helper/nginx、健康检查与日志 |
+| `bin/wbstack` | 渲染配置、管理 wbexec/edge-helper/nginx、热加载、日志轮转、状态与诊断 |
 | `stack.env.example` | 通用配置模板 |
 | `scripts/build-go.sh` | 构建 Go 二进制（默认 Linux/amd64） |
 | `scripts/bootstrap.sh` | 通用环境安装/启动（nginx + 构建 + wbstack） |
 | `tests/smoke_stack.py` | WSL/Linux 冒烟测试 |
+| `tests/test_wbstack.py` | `bin/wbstack` 跨平台单元测试 |
 
-## 6. 使用
+## 10. 使用
 
 ```bash
 # 构建
@@ -98,9 +152,14 @@ bash scripts/build-go.sh
 # 通用方式启动
 python3 bin/wbstack --config /workspace/etc/wb.env start
 python3 bin/wbstack --config /workspace/etc/wb.env status
+python3 bin/wbstack --config /workspace/etc/wb.env health
+python3 bin/wbstack --config /workspace/etc/wb.env reload
+python3 bin/wbstack --config /workspace/etc/wb.env restart
 python3 bin/wbstack --config /workspace/etc/wb.env stop
 python3 bin/wbstack --config /workspace/etc/wb.env check
+python3 bin/wbstack --config /workspace/etc/wb.env diagnostics --summary
 python3 bin/wbstack --config /workspace/etc/wb.env logs wbexec --lines 80
+python3 bin/wbstack --config /workspace/etc/wb.env rotate-logs
 ```
 
 接入应用时，在配置里指定：
@@ -113,15 +172,20 @@ EDGE_HOOKS_FILE=/workspace/workbuddy-exec/services/hooks.json
 `wbstack` 会渲染 `ROUTES_DIR/*.conf` 到 `WB_STATE_DIR/rendered-routes.d/` 并启动 nginx。
 配置项说明见 `stack.env.example`；Go 模块、钩子字段、控制面 API 细节见 `connect/README.md`。
 
-## 7. 测试
+## 11. 测试
 
 ```bash
 # Go 单元测试
 cd connect && go test ./... && go vet ./...
+
+# wbstack 单元测试（跨平台，不需要 nginx）
+python3 -m unittest discover -s tests -v
 
 # WSL/Linux 冒烟测试（真实 nginx + 真实 Go 二进制 + mock 应用）
 python3 tests/smoke_stack.py
 ```
 
 冒烟测试覆盖：控制面 exec/upload/download、`/sw.js`、`cookie-login` 自动登录与 token 轮换、
-`json-header` 注入与轮换、路由前缀剥离、WebSocket 升级头透传、未知路径 404。
+`json-header` 注入与轮换、路由前缀剥离、WebSocket 升级头透传、未知路径 404，
+以及 `reload` 生效/失败保留旧配置、版本响应头与 `status.json`、`PENDING` 状态、重复路由拒绝、
+日志轮转与 `SIGUSR1` 重开、`diagnostics` 结构。

@@ -12,11 +12,15 @@
 // Aliases without the "__" prefix (/exec, /upload, /download) are supported as
 // well. All behaviour is controlled by WB_* environment variables; see
 // internal/wbexec/config.go.
+//
+// When WB_LOG_FILE is set, logs are appended to that file instead of stderr
+// and the file is reopened on SIGUSR1 (sent by wbstack after log rotation).
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -24,12 +28,17 @@ import (
 	"syscall"
 	"time"
 
+	"connect/internal/logfile"
 	"connect/internal/wbexec"
 )
 
 func main() {
 	cfg := wbexec.LoadConfig()
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	sink, err := logfile.Open(os.Getenv("WB_LOG_FILE"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "workbuddy-exec: cannot open log file: %v; logging to stderr\n", err)
+	}
+	logger := slog.New(slog.NewTextHandler(sink, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	srv, err := wbexec.NewServer(cfg, logger)
 	if err != nil {

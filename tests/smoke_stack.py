@@ -5,7 +5,9 @@ Requires: python3, nginx in PATH, built Go binaries in connect/bin/.
 Starts one mock application upstream, loads a sample hooks file + routes.d
 snippet, starts the real stack on high ports with a temp config, and asserts
 control-plane, auth, header injection, Service Worker neutralisation and
-application routing.
+application routing. It then exercises Phase A: reload with a new route,
+failed reload keeping the old config, config version headers, pending status,
+duplicate-route rejection, log rotation with SIGUSR1 reopen, and diagnostics.
 """
 
 import base64
@@ -74,6 +76,177 @@ def request(path, method="GET", headers=None, body=None):
 def expect(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def header_value(headers, name):
+    for key, value in headers.items():
+        if key.lower() == name.lower():
+            return value
+    return None
+
+
+def wait_for(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def phase_a_checks(tmp, routes, stack, request):
+    """Phase A: config versions, reload, route lint, log rotation and diagnostics."""
+    state = tmp / "state"
+    extra = routes / "extra.conf"
+    route_v1 = 'location /extra/ {\n    default_type text/plain;\n    return 200 "extra-v1";\n}\n'
+    route_v2 = 'location /extra/ {\n    default_type text/plain;\n    return 200 "extra-v2";\n}\n'
+
+    # A1: a new route snippet becomes active after reload
+    extra.write_text(route_v1, encoding="utf-8")
+    pid_before = int((state / "nginx.pid").read_text().strip())
+    result = stack("reload")
+    expect("config" in result.stdout and (state / "nginx.conf").as_posix() in result.stdout,
+           "reload output must name the config file: %s" % result.stdout)
+    status, _, data = request("/extra/x")
+    expect(status == 200 and data == b"extra-v1", "reload did not apply the new route: %s %r" % (status, data))
+    pid_after = int((state / "nginx.pid").read_text().strip())
+    expect(pid_before == pid_after, "reload must keep the nginx master pid (%s != %s)" % (pid_before, pid_after))
+
+    # A2: status.json and the X-WB-Config header report the same effective version
+    status_json = json.loads((state / "status.json").read_text(encoding="utf-8"))
+    expect(status_json["config_hash"][:12] in result.stdout, "reload should print the config version")
+    status, headers, _ = request("/sw.js")
+    expect(status == 200 and header_value(headers, "X-WB-Config") == status_json["config_hash"],
+           "X-WB-Config header must match status.json: %s" % headers)
+    status, headers, _ = request("/healthz")
+    expect(header_value(headers, "X-WB-Config") == status_json["config_hash"],
+           "healthz must carry the config version header")
+    health = json.loads(stack("health").stdout)
+    expect(health["ok"] is True, "health should be ok: %s" % health)
+    cfg_state = health["config"]
+    expect(cfg_state["hash_effective"] == cfg_state["hash_sources"] == cfg_state["hash_disk"],
+           "config versions should converge after reload: %s" % cfg_state)
+    expect(cfg_state["pending_reload"] is False, "pending_reload should be false after reload")
+    expect(cfg_state["rendered_at"] and cfg_state["applied_at"], "status must record render/apply times")
+    expect(health["logs"]["total_bytes"] > 0 and health["logs"]["limit_bytes"] > 0,
+           "health must report log sizes")
+    expect(health["disk"]["filesystems"] and health["disk"]["ok"] is True, "health must report disk space")
+
+    # A2: editing sources without reload leaves rendered and effective versions apart
+    extra.write_text(route_v2, encoding="utf-8")
+    status, _, data = request("/extra/x")
+    expect(data == b"extra-v1", "unreloaded change must not be active yet")
+    health = json.loads(stack("health").stdout)
+    expect(health["config"]["pending_reload"] is True, "health must show a pending reload: %s" % health["config"])
+    expect(health["config"]["hash_sources"] != health["config"]["hash_effective"],
+           "pending config should have a different source hash")
+    status_result = stack("status")
+    expect(status_result.returncode == 0 and "PENDING" in status_result.stdout,
+           "status must show PENDING: %s" % status_result.stdout)
+
+    # A1: start also applies a changed config to a running nginx
+    stack("start")
+    status, _, data = request("/extra/x")
+    expect(status == 200 and data == b"extra-v2", "start must hot-reload changed config: %r" % data)
+
+    # A5: lint rejects duplicate locations before nginx sees them
+    dup1, dup2 = routes / "dup1.conf", routes / "dup2.conf"
+    dup1.write_text("location /dupe/ { return 200 a; }\n", encoding="utf-8")
+    dup2.write_text("location /dupe/ { return 200 b; }\n", encoding="utf-8")
+    result = stack("reload", check=False)
+    expect(result.returncode != 0, "duplicate locations must be rejected")
+    expect("duplicate location" in result.stdout and "dup1.conf" in result.stdout and "dup2.conf" in result.stdout,
+           "lint error must name both files: %s" % result.stdout)
+    dup1.unlink()
+    dup2.unlink()
+    status, _, data = request("/extra/x")
+    expect(data == b"extra-v2", "a rejected lint result must not affect the running nginx")
+
+    # A1: nginx -t failure aborts reload and keeps the old config active
+    extra.write_text(route_v2 + "not_a_real_directive foo;\n", encoding="utf-8")
+    result = stack("reload", check=False)
+    expect(result.returncode != 0, "invalid nginx config must fail reload")
+    expect("extra.conf" in result.stdout,
+           "nginx -t error must point at the source route file: %s" % result.stdout)
+    status, _, data = request("/extra/x")
+    expect(status == 200 and data == b"extra-v2", "old config must stay active after failed reload")
+    status, _, data = request("/healthz")
+    expect(status == 200, "public healthz must still answer after failed reload")
+    health = json.loads(stack("health").stdout)
+    expect(health["config"]["pending_reload"] is True, "failed reload must leave the new config pending")
+    expect(int((state / "nginx.pid").read_text().strip()) == pid_before, "failed reload must not restart nginx")
+    extra.write_text(route_v2, encoding="utf-8")
+    stack("reload")
+    status, _, data = request("/extra/x")
+    expect(data == b"extra-v2", "reload should apply the fixed config")
+
+    # A3: size-based rotation, reopen via SIGUSR1, bounded history
+    for _ in range(25):
+        request("/__exec", "POST", {"Content-Type": "application/json"},
+                json.dumps({"cmd": "true"}).encode())
+        request("/healthz")
+    result = stack("rotate-logs")
+    expect("nginx-access" in result.stdout and "wbexec" in result.stdout,
+           "expected nginx-access and wbexec logs to rotate: %s" % result.stdout)
+    expect((state / "nginx-access.log.1").exists() and (state / "wbexec.log.1").exists(),
+           "rotated history files missing")
+    time.sleep(0.2)  # let services process SIGUSR1
+    wbexec_rotated_size = (state / "wbexec.log.1").stat().st_size
+    request("/__exec", "POST", {"Content-Type": "application/json"},
+            json.dumps({"cmd": "true"}).encode())
+    expect(wait_for(lambda: (state / "wbexec.log").exists() and (state / "wbexec.log").stat().st_size > 0),
+           "wbexec must reopen the fresh log file on SIGUSR1")
+    expect((state / "wbexec.log.1").stat().st_size == wbexec_rotated_size,
+           "wbexec must write to the fresh log after rotation, not the rotated file")
+    marker = "/__rotate-marker-%d" % time.time_ns()
+    status, _, _ = request(marker)
+    expect(wait_for(lambda: marker in (state / "nginx-access.log").read_text(encoding="utf-8", errors="replace")),
+           "nginx must reopen its access log on SIGUSR1")
+    expect(marker not in (state / "nginx-access.log.1").read_text(encoding="utf-8", errors="replace"),
+           "rotated nginx log must stay frozen")
+    for _ in range(5):
+        stack("rotate-logs", "--force")
+    history = sorted(item.name for item in state.iterdir()
+                     if item.name.startswith("wbexec.log") and item.name != "wbexec.log")
+    expect(set(history) <= {"wbexec.log.1", "wbexec.log.2"} and "wbexec.log.2" in history,
+           "log history must stay bounded by WB_LOG_KEEP: %s" % history)
+    result = stack("logs", "nginx", "--lines", "3")
+    expect(result.returncode == 0 and "nginx-error.log" in result.stdout,
+           "logs nginx should read nginx-error.log")
+
+    # A4: diagnostics are structured and isolated
+    result = stack("diagnostics")
+    expect(result.returncode == 0, "diagnostics failed: %s" % result.stdout)
+    report = json.loads(result.stdout)
+    for name in ("cpu", "memory", "disk", "inodes", "ports", "processes", "services",
+                 "dns", "http", "https", "easytier"):
+        expect(name in report["checks"], "diagnostics missing check %s" % name)
+        expect(report["checks"][name]["status"] in ("ok", "fail", "skipped"),
+               "unexpected status for %s: %s" % (name, report["checks"][name]))
+    expect(report["checks"]["cpu"]["status"] == "ok" and report["checks"]["cpu"]["cores"] >= 1,
+           "cpu diagnostics failed: %s" % report["checks"]["cpu"])
+    expect(report["checks"]["memory"]["status"] == "ok" and report["checks"]["memory"]["total_bytes"] > 0,
+           "memory diagnostics failed: %s" % report["checks"]["memory"])
+    expect(report["checks"]["disk"]["status"] == "ok", "disk diagnostics failed: %s" % report["checks"]["disk"])
+    for name in ("nginx", "wbexec", "edge"):
+        expect(report["checks"]["processes"][name]["running"] is True,
+               "diagnostics must see %s running" % name)
+    upstreams = report["checks"]["services"]["upstreams"]
+    expect(any(item["upstream"] == "127.0.0.1:39080" and item.get("tcp") == "ok" for item in upstreams),
+           "mock app upstream must be probed ok: %s" % upstreams)
+    listening = [item["local"] for item in report["checks"]["ports"]["listening"]]
+    expect(any(item.endswith(":%d" % PUBLIC_PORT) for item in listening),
+           "public port missing from listening sockets: %s" % listening)
+    local_report = json.loads(stack("diagnostics", "--no-network").stdout)
+    expect("dns" not in local_report["checks"], "--no-network should skip network probes")
+
+    # A1: reload falls back to start when nginx is not running
+    stack("stop")
+    result = stack("reload")
+    expect("starting the stack instead" in result.stdout,
+           "reload without nginx should fall back to start: %s" % result.stdout)
+    status, _, _ = request("/healthz")
+    expect(status == 200, "reload fallback did not start the stack")
 
 
 def main():
@@ -187,6 +360,8 @@ location /api/ {
             "PUBLIC_SCHEME=https",
             "WB_STATE_DIR=%s" % (tmp / "state"),
             "WB_WORKDIR=%s" % tmp,
+            "WB_LOG_MAX_BYTES=2048",
+            "WB_LOG_KEEP=2",
         ]) + "\n",
         encoding="utf-8",
     )
@@ -272,6 +447,8 @@ location /api/ {
 
         status, _, data = request("/does-not-exist")
         expect(status == 404 and json.loads(data)["ok"] is False, "unknown path should 404")
+
+        phase_a_checks(tmp, routes, stack, request)
 
         print("SMOKE OK")
         return 0

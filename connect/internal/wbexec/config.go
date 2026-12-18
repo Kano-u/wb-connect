@@ -10,7 +10,7 @@ import (
 
 const (
 	Service = "workbuddy-exec"
-	Version = "1.0.0"
+	Version = "1.1.0"
 )
 
 // Config holds all tunables for the standalone exec server. Values are loaded

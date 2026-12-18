@@ -2,11 +2,15 @@
 //
 // It never proxies application traffic. Service-specific hooks are loaded from
 // the JSON file named by EDGE_HOOKS_FILE (or EDGE_HOOKS_FILE may be empty).
+//
+// When EDGE_LOG_FILE is set, logs are appended to that file instead of stderr
+// and the file is reopened on SIGUSR1 (sent by wbstack after log rotation).
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,11 +19,16 @@ import (
 	"time"
 
 	"connect/internal/edge"
+	"connect/internal/logfile"
 )
 
 func main() {
 	cfg, err := edge.LoadConfig()
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	sink, openErr := logfile.Open(os.Getenv("EDGE_LOG_FILE"))
+	if openErr != nil {
+		fmt.Fprintf(os.Stderr, "edge-helper: cannot open log file: %v; logging to stderr\n", openErr)
+	}
+	logger := slog.New(slog.NewTextHandler(sink, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	if err != nil {
 		logger.Error("failed to load hooks", "file", cfg.HooksFile, "err", err)
 		os.Exit(1)

@@ -26,10 +26,11 @@ connect/
 │   │   ├── process_unix.go   进程组与超时清理（Unix）
 │   │   ├── process_other.go  非 Unix 回退
 │   │   └── util.go
-│   └── edge/
-│       ├── config.go         钩子配置加载与 cookie 名计算
-│       ├── server.go         auth_request 子请求与钩子实现
-│       └── server_test.go
+│   ├── edge/
+│   │   ├── config.go         钩子配置加载与 cookie 名计算
+│   │   ├── server.go         auth_request 子请求与钩子实现
+│   │   └── server_test.go
+│   └── logfile/              可重开日志 sink（SIGUSR1 重开，供日志轮转）
 └── bin/                      构建产物（Linux/amd64 静态二进制）
 ```
 
@@ -76,6 +77,7 @@ python3 tests/smoke_stack.py
 | `WB_MAX_BODY` | `1048576` | 请求体上限（`/__exec` JSON） |
 | `WB_MAX_UPLOAD` | `67108864` | `/__upload` 单文件上限（默认 64 MiB） |
 | `WB_EXEC_TOKEN` | 空 | 非空时要求 `X-Exec-Token` 请求头 |
+| `WB_LOG_FILE` | 空 | 非空时日志追加写入该文件（wbstack 设为 `<state>/wbexec.log`），收到 `SIGUSR1` 后重开（日志轮转） |
 
 ### 路由
 
@@ -93,6 +95,8 @@ python3 tests/smoke_stack.py
 - 路径经 `filepath.Abs` 解析；相对路径基于 `Workdir`。当前**不做沙箱/jail 限制**（服务本身即远程 shell）。
 - `/__download` 用 `http.ServeContent` 流式发送并设置 `Content-Disposition`。
 - 上传在目标同目录创建临时文件，写完后 `rename` 原子替换；请求缺 `Content-Length` 或超限返回 4xx/413。
+- 日志默认写 `stderr`；`WB_LOG_FILE` 非空（wbstack 启动时设置）时追加写入该文件，收到 `SIGUSR1` 后重开文件
+  （`internal/logfile`）。wbstack 按 rename 轮转后发送该信号，进程重启后继续写当前日志。
 
 ## edge-helper（可配置钩子）
 
@@ -107,6 +111,7 @@ python3 tests/smoke_stack.py
 | `EDGE_PORT` | `3102` | 监听端口 |
 | `EDGE_HOOKS_FILE` | `<state>/hooks.json` | 钩子配置文件 |
 | `EDGE_PUBLIC_HOST` | 取 `SANDBOX_HOST` | 计算 cookie 名时的默认主机名（也可在钩子里用 `cookie_host` 覆盖） |
+| `EDGE_LOG_FILE` | 空 | 非空时日志追加写入该文件（wbstack 设为 `<state>/edge.log`），收到 `SIGUSR1` 后重开（日志轮转） |
 
 ### 钩子配置
 
@@ -154,6 +159,7 @@ python3 tests/smoke_stack.py
 - token 文件 / JSON 文件按 `mtime+size` 缓存，文件变化后自动重读，**轮换无需重启或 reload**。
 - 文件读取失败不会让 helper 崩溃：`cookie-login` 返回明确 `503`，`json-header` 返回 `204` 但不带注入头。
 - 所有响应带 `Cache-Control: no-store`。
+- 日志默认写 `stderr`；`EDGE_LOG_FILE` 非空时写入该文件，收到 `SIGUSR1` 后重开（日志轮转）。
 
 ## nginx 协作与扩展
 
