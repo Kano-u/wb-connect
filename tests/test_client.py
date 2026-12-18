@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -47,7 +48,13 @@ class MockHandler(BaseHTTPRequestHandler):
 
     def _handle_download(self):
         server = self.server
-        data = server.download_data
+        parsed = urllib.parse.urlsplit(self.path)
+        remote_path = (urllib.parse.parse_qs(parsed.query).get("path") or [""])[0]
+        server.download_paths.append(remote_path)
+        if remote_path in server.download_fail_paths:
+            self._json(404, {"ok": False, "error": "file not found"})
+            return
+        data = server.download_files.get(remote_path, server.download_data)
         total = len(data)
         range_header = self.headers.get("Range")
         if range_header:
@@ -92,6 +99,24 @@ class MockHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         server = self.server
         length = int(self.headers.get("Content-Length", "0") or "0")
+        parsed_path = urllib.parse.urlsplit(self.path).path
+        if parsed_path in ("/__export", "/export"):
+            raw = self.rfile.read(length)
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                self._json(400, {"ok": False, "error": "invalid json"})
+                return
+            server.last_payload = payload
+            if server.export_error:
+                status, message = server.export_error
+                self._json(status, {"ok": False, "error": message})
+                return
+            if not server.export_response:
+                self._json(500, {"ok": False, "error": "no export configured"})
+                return
+            self._json(200, server.export_response)
+            return
         if self.path.startswith("/__upload"):
             digest = hashlib.sha256()
             remaining = length
@@ -177,7 +202,12 @@ class ClientTests(unittest.TestCase):
         self.server.last_payload = None
         self.server.last_command = None
         self.server.download_data = b""
+        self.server.download_files = {}
+        self.server.download_paths = []
+        self.server.download_fail_paths = set()
         self.server.interrupt_download = False
+        self.server.export_response = None
+        self.server.export_error = None
         self.server.capture_upload = True
         self.server.upload_data = b""
         self.server.upload_sha_header = None
@@ -192,7 +222,7 @@ class ClientTests(unittest.TestCase):
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_client(self, args, env=None):
+    def run_client(self, args, env=None, cwd=None):
         full_env = os.environ.copy()
         full_env.pop("WB_EXEC_PROTOCOL", None)
         full_env.pop("WB_EXEC_TOKEN", None)
@@ -201,6 +231,7 @@ class ClientTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(CLIENT), "--url", self.base_url, *args],
             env=full_env,
+            cwd=str(cwd) if cwd else None,
             text=True,
             encoding="utf-8",
             stdout=subprocess.PIPE,
@@ -280,6 +311,127 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(local.read_bytes(), data)
         self.assertFalse(part.exists())
+
+
+    def test_export_downloads_archive_manifest_and_checksums(self):
+        archive = b"archive-content" * 100
+        manifest = json.dumps({"schema": 1, "entries": []}).encode()
+        checksums = (hashlib.sha256(archive).hexdigest() + "  proj.tar.gz\n").encode()
+        self.server.export_response = {
+            "ok": True,
+            "path": "/state/packs/proj-20261219T000000Z.tar.gz",
+            "format": "tar.gz",
+            "size": len(archive),
+            "sha256": hashlib.sha256(archive).hexdigest(),
+            "manifest_path": "/state/packs/proj-20261219T000000Z.tar.gz.manifest.json",
+            "checksums_path": "/state/packs/proj-20261219T000000Z.tar.gz.sha256",
+            "files": 2,
+        }
+        self.server.download_files = {
+            self.server.export_response["path"]: archive,
+            self.server.export_response["manifest_path"]: manifest,
+            self.server.export_response["checksums_path"]: checksums,
+        }
+        local = self.tmp / "out" / "proj.tar.gz"
+        result = self.run_client([
+            "--export", "/workspace/proj",
+            "--export", "/workspace/etc",
+            "--format", "tar.gz",
+            "--output", str(local),
+            "--json",
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = self.server.last_payload
+        self.assertEqual(payload, {
+            "paths": ["/workspace/proj", "/workspace/etc"],
+            "format": "tar.gz",
+        })
+        self.assertEqual(local.read_bytes(), archive)
+        manifest_local = local.with_name(local.name + ".manifest.json")
+        checksums_local = local.with_name(local.name + ".sha256")
+        self.assertEqual(manifest_local.read_bytes(), manifest)
+        self.assertEqual(checksums_local.read_bytes(), checksums)
+        self.assertEqual(
+            self.server.download_paths,
+            [
+                self.server.export_response["path"],
+                self.server.export_response["manifest_path"],
+                self.server.export_response["checksums_path"],
+            ],
+        )
+        output = json.loads(result.stdout)
+        self.assertTrue(output["ok"])
+        self.assertEqual(output["local_path"], str(local))
+        self.assertEqual(output["local_manifest_path"], str(manifest_local))
+        self.assertEqual(output["local_checksums_path"], str(checksums_local))
+        self.assertEqual(output["downloaded_size"], len(archive))
+
+    def test_export_default_output_name(self):
+        archive = b"zst-bytes"
+        self.server.export_response = {
+            "ok": True,
+            "path": "/state/packs/proj-123.tar.zst",
+            "format": "tar.zst",
+            "size": len(archive),
+            "sha256": hashlib.sha256(archive).hexdigest(),
+            "manifest_path": "/state/packs/proj-123.tar.zst.manifest.json",
+            "checksums_path": "/state/packs/proj-123.tar.zst.sha256",
+        }
+        self.server.download_files = {
+            "/state/packs/proj-123.tar.zst": archive,
+            "/state/packs/proj-123.tar.zst.manifest.json": b"{}",
+            "/state/packs/proj-123.tar.zst.sha256": b"x",
+        }
+        result = self.run_client(["--export", "proj"], cwd=self.tmp)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.last_payload, {"paths": ["proj"]})
+        local = self.tmp / "proj-123.tar.zst"
+        self.assertEqual(local.read_bytes(), archive)
+        self.assertIn("exported tar.zst", result.stdout)
+        self.assertIn("manifest:", result.stdout)
+        self.assertIn("checksums:", result.stdout)
+
+    def test_export_error_and_sidecar_failure(self):
+        self.server.export_error = (400, "paths must not overlap")
+        result = self.run_client(["--export", "a", "--output", str(self.tmp / "x.tar.gz")])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("HTTP 400: paths must not overlap", result.stderr)
+        self.assertFalse((self.tmp / "x.tar.gz").exists())
+
+        archive = b"archive"
+        self.server.export_error = None
+        self.server.export_response = {
+            "ok": True,
+            "path": "/packs/x.tar.gz",
+            "format": "tar.gz",
+            "size": len(archive),
+            "sha256": hashlib.sha256(archive).hexdigest(),
+            "manifest_path": "/packs/x.tar.gz.manifest.json",
+            "checksums_path": "/packs/x.tar.gz.sha256",
+        }
+        self.server.download_files = {"/packs/x.tar.gz": archive}
+        self.server.download_fail_paths = {"/packs/x.tar.gz.manifest.json"}
+        local = self.tmp / "x.tar.gz"
+        result = self.run_client(["--export", "x", "--output", str(local)])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("HTTP 404: file not found", result.stderr)
+        self.assertTrue(local.exists())
+
+    def test_export_argument_validation(self):
+        local = self.tmp / "f.txt"
+        local.write_text("x", encoding="utf-8")
+        result = self.run_client(["--upload", str(local), "--export", "a"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot be combined", result.stderr)
+        result = self.run_client(["--export", "a", "--", "true"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot be combined", result.stderr)
+        result = self.run_client(["--export", "a", "--remote", "b"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--remote", result.stderr)
+        result = self.run_client(["--format", "tar.zst", "--", "true"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--format requires --export", result.stderr)
 
 
 if __name__ == "__main__":

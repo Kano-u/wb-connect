@@ -167,7 +167,8 @@ func TestCompressedCommandProtocolAndCapabilities(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/__capabilities", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"download_range"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"download_range"`) ||
+		!strings.Contains(rec.Body.String(), `snapshot_export`) {
 		t.Fatalf("capabilities code=%d body=%s", rec.Code, rec.Body.String())
 	}
 

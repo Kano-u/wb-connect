@@ -21,6 +21,7 @@ func capabilities() []string {
 		"upload_sha256",
 		"download_range",
 		"pack",
+		"snapshot_export",
 		"job_artifacts",
 	}
 }

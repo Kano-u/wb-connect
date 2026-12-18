@@ -4,7 +4,7 @@
 
 | 命令 | 作用 | 默认监听 |
 | --- | --- | --- |
-| `cmd/wbexec` | 通用控制面：`/__exec`、`/__jobs`、`/__upload`、`/__download`、`/__pack`、`/__capabilities`、`/healthz`、状态 JSON | `WB_BIND:WB_PORT`（wbstack 下为 `127.0.0.1:3101`） |
+| `cmd/wbexec` | 通用控制面：`/__exec`、`/__jobs`、`/__upload`、`/__download`、`/__pack`、`/__export`、`/__capabilities`、`/healthz`、状态 JSON | `WB_BIND:WB_PORT`（wbstack 下为 `127.0.0.1:3101`） |
 | `cmd/edge-helper` | nginx `auth_request` 内部 helper：按 `EDGE_HOOKS_FILE` 执行可配置钩子 | `EDGE_BIND:EDGE_PORT`（默认 `127.0.0.1:3102`） |
 
 两者都**不代理业务流量**；业务路由由应用仓库以 `ROUTES_DIR/*.conf` 提供，由 nginx 直接转发到上游。
@@ -82,7 +82,8 @@ python3 tests/smoke_stack.py
 | `WB_JOB_MAX_TIMEOUT` | `86400` | 异步任务允许指定的最大超时（秒） |
 | `WB_JOB_RETENTION` | `100` | 保留的已结束任务数量（按创建时间清理最旧的，含其目录） |
 | `WB_ARTIFACT_RETENTION` | `20` | 保留任务产物目录（`<job>/artifacts/`）的最近任务数；更旧任务的产物清理但日志保留 |
-| `WB_PACKS_DIR` | `$WB_STATE_DIR/packs`（即 `JobsDir` 同级 `packs`） | `/__pack` 未指定 `output` 时的默认输出目录 |
+| `WB_PACKS_DIR` | `$WB_STATE_DIR/packs`（即 `JobsDir` 同级 `packs`） | `/__pack` 与 `/__export` 未指定 `output` 时的默认输出目录 |
+| `WB_SNAPSHOT_TIMEOUT` | `600` | 单次 `/__export` 超时（秒），超时返回 `504` 并清理临时文件 |
 | `WB_EXEC_TOKEN` | 空 | 非空时要求 `X-Exec-Token` 请求头（同样适用于 `/__jobs*`） |
 | `WB_LOG_FILE` | 空 | 非空时日志追加写入该文件（wbstack 设为 `<state>/wbexec.log`），收到 `SIGUSR1` 后重开（日志轮转） |
 
@@ -96,6 +97,7 @@ python3 tests/smoke_stack.py
 | `POST /__upload`、`POST /upload` | 请求体为文件原始字节，`?path=<remote>`；流式写临时文件 + 可选 SHA-256 校验（`X-Upload-SHA256` 或 `?sha256=`）+ 原子替换 |
 | `GET /__download`、`GET /download` | `?path=<remote>`，流式返回文件；支持 `HEAD`、`Range`（206/416） |
 | `POST /__pack`、`POST /pack` | JSON `{path, format?, output?}` 调用系统 `tar`/`gzip`/`zstd` 打包目录或文件；临时文件 + 原子替换，返回 `size`/`sha256` |
+| `POST /__export`、`POST /export` | JSON `{paths: [...], format?, output?}` 显式导出目录/文件；归档内嵌清单与逐文件校验和，生成 `.manifest.json` / `.sha256` sidecar |
 | `POST /__jobs`、`POST /jobs` | JSON `{cmd?, cmd_gzip_base64?, cwd?, timeout?, env?, artifacts?}` → 立即返回 `{ok, id, status: "queued"}` |
 | `GET /__jobs`、`GET /jobs` | `{ok, jobs, count}`，按创建时间倒序；不返回 `env` |
 | `GET /__jobs/<id>` | 任务详情（状态、退出码、起止时间、cwd、输出路径、`artifacts`、`artifact_errors` 等）；不返回 `env` |
@@ -126,6 +128,12 @@ python3 tests/smoke_stack.py
 - 任务 `artifacts` 接受路径字符串或 `{path, name}` 对象（最多 32 项、名称不可重复且不能包含路径分隔符）；
   成功任务结束时复制/硬链接到 `<jobDir>/artifacts/` 并计算大小与 SHA-256（失败任务不收集产物）。
   `WB_ARTIFACT_RETENTION` 清理较旧任务的产物目录。
+- `/__export` 只处理显式 `paths`（非空、最多 32 项、去重、禁止嵌套/重叠与文件系统根目录，拒绝 `.wb-export`
+  保留与重复 basename），不扫描 `Workdir`。归档由 Go `archive/tar` 流式写出（`tar.gz` 用 `compress/gzip`，
+  `tar.zst` 通过管道调用系统 `zstd`），逐文件边写边算 SHA-256；包内 `.wb-export/manifest.json` 记录源列表、
+  汇总与条目（类型/大小/哈希/权限/mtime/link_target），`.wb-export/SHA256SUMS` 供本地 `sha256sum -c`。
+  归档旁原子写入 `<archive>.manifest.json`（含归档自身 `name`/`size`/`sha256`）与 `<archive>.sha256`；
+  输出或 sidecar 已存在返回 `409`，失败/取消/超时（`WB_SNAPSHOT_TIMEOUT`，默认 600s，超时 `504`）清理临时文件。
 - 日志默认写 `stderr`；`WB_LOG_FILE` 非空（wbstack 启动时设置）时追加写入该文件，收到 `SIGUSR1` 后重开文件
   （`internal/logfile`）。wbstack 按 rename 轮转后发送该信号，进程重启后继续写当前日志。
 

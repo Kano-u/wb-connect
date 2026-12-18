@@ -89,6 +89,28 @@ class ConfigLoadingTests(StackFixture):
         self.assertEqual(cfg["WB_PORT"], "3000")
         self.assertEqual(cfg["WB_DIAG_TIMEOUT"], "9")
 
+    def test_snapshot_timeout_default_and_wbexec_passthrough(self):
+        self.assertEqual(self.cfg["WB_SNAPSHOT_TIMEOUT"], "600")
+        self.cfg["WB_SNAPSHOT_TIMEOUT"] = "123"
+        captured = {}
+        original_start = wbstack.start_service
+        original_go_bin = wbstack.go_bin
+
+        def fake_start_service(cfg, name, cmd, extra_env, marker):
+            captured["name"] = name
+            captured["env"] = dict(extra_env)
+            return 12345
+
+        wbstack.start_service = fake_start_service
+        wbstack.go_bin = lambda cfg, key, default: "wbexec"
+        try:
+            wbstack.start_wbexec(self.cfg)
+        finally:
+            wbstack.start_service = original_start
+            wbstack.go_bin = original_go_bin
+        self.assertEqual(captured["name"], "wbexec")
+        self.assertEqual(captured["env"]["WB_SNAPSHOT_TIMEOUT"], "123")
+
 
 class RenderAndHashTests(StackFixture):
     def test_hash_is_stable_and_covers_routes(self):
@@ -608,7 +630,7 @@ class ServiceManifestTests(StackFixture):
         self.write_manifest([
             {"name": "root", "public_paths": ["/"], "upstream": "127.0.0.1:8001",
              "route": {"mode": "generated"}},
-            {"name": "ctl", "public_paths": ["/healthz", "/workbench/x", "/_internal/a", "/__exec"],
+            {"name": "ctl", "public_paths": ["/healthz", "/workbench/x", "/_internal/a", "/__exec", "/__export"],
              "upstream": "127.0.0.1:8002", "route": {"mode": "manual"}},
         ])
         with self.assertRaises(wbstack.ConfigError) as ctx:
@@ -620,6 +642,7 @@ class ServiceManifestTests(StackFixture):
         self.assertIn("/workbench/x", message)
         self.assertIn("/_internal/a", message)
         self.assertIn("/__exec", message)
+        self.assertIn("/__export", message)
 
     def test_manifest_schema_1_is_rejected_with_migration_hint(self):
         path = self.tmp / "services.json"

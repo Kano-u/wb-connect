@@ -25,6 +25,7 @@ nginx（唯一公网端口，数据面）
   ├─ /__upload /upload          → 127.0.0.1:3101  wbexec 上传（流式、校验和）
   ├─ /__download /download      → 127.0.0.1:3101  wbexec 下载（Range）
   ├─ /__pack /pack              → 127.0.0.1:3101  wbexec 目录打包
+  ├─ /__export /export          → 127.0.0.1:3101  wbexec 显式目录导出（清单+校验和）
   ├─ /__capabilities            → 127.0.0.1:3101  wbexec 协议能力探测
   ├─ /healthz                   → 127.0.0.1:3101  wbexec 健康检查
   ├─ /sw.js                     → 自销毁 Service Worker（防根作用域 SW 劫持）
@@ -167,6 +168,18 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 
 - `POST /__pack` JSON `{path, format?, output?}`，调用系统 `tar`/`gzip`/`zstd`，输出到临时文件后原子替换，
   返回路径、大小与 SHA-256；缺少工具或命令失败返回明确错误。
+
+### 4.3.1 快照与导出（D1）
+
+- `POST /__export`（别名 `/export`）JSON `{paths: [...], format?, output?}`；仅导出显式路径，拒绝空列表、
+  重复/嵌套/重叠、文件系统根目录、重复 basename 与 `.wb-export` 保留名，不默认扫描沙箱。
+- 归档顶层为各源 basename；内嵌 `.wb-export/manifest.json`（schema 1）与 `.wb-export/SHA256SUMS`
+  （逐普通文件 SHA-256，兼容 `sha256sum -c`）。归档旁原子写出 `<archive>.manifest.json`（附加归档哈希/大小）
+  与 `<archive>.sha256`；输出已存在返回 409，不覆盖。
+- `tar`/`tar.gz` 由 Go 流式写出（不跟随目录内符号链接，特殊文件跳过并记录）；`tar.zst` 通过系统 `zstd`
+  管道压缩。`WB_SNAPSHOT_TIMEOUT`（默认 600 秒）控制超时，取消/失败清理临时文件；不自动上传远端。
+- 客户端 `client/wbexec.py --export <remote>... [--format ...] [--output <local>]` 调用该接口并下载归档及
+  两个 sidecar；保留原有 `--upload`/`--download`/命令执行行为。
 
 ### 4.4 压缩命令协议（B5）
 

@@ -251,7 +251,19 @@ def main(argv=None):
     )
     parser.add_argument("--download", metavar="REMOTE", help="download a remote file")
     parser.add_argument(
-        "--output", metavar="LOCAL", help="local output path for --download"
+        "--export",
+        action="append",
+        default=[],
+        metavar="REMOTE",
+        help="export a remote directory/file as an archive (repeatable)",
+    )
+    parser.add_argument(
+        "--format",
+        default=None,
+        help="archive format for --export: tar.zst, tar.gz or tar (server default: tar.gz)",
+    )
+    parser.add_argument(
+        "--output", metavar="LOCAL", help="local output path for --download/--export"
     )
     parser.add_argument(
         "--no-resume",
@@ -276,11 +288,17 @@ def main(argv=None):
     command = " ".join(cmd_args).strip()
     if args.upload and args.download:
         parser.error("--upload and --download cannot be combined")
-    if args.upload or args.download:
+    if args.export and (args.upload or args.download):
+        parser.error("--export cannot be combined with --upload/--download")
+    if args.export and args.remote:
+        parser.error("--remote cannot be combined with --export")
+    if args.upload or args.download or args.export:
         if command:
-            parser.error("a command cannot be combined with --upload/--download")
+            parser.error("a command cannot be combined with --upload/--download/--export")
     elif not command:
         parser.error("a command is required after --")
+    if args.format and not args.export:
+        parser.error("--format requires --export")
 
     env_extra = {}
     for item in args.env:
@@ -319,6 +337,106 @@ def main(argv=None):
         except Exception as exc:
             print("wbexec: opening share link failed: %s" % exc, file=sys.stderr)
             return 1
+
+    if args.export:
+        payload = {"paths": list(args.export)}
+        if args.format:
+            payload["format"] = args.format
+        try:
+            response = _post_json(
+                opener,
+                origin + "/__export",
+                payload,
+                timeout=args.timeout + 15,
+                token=args.token,
+            )
+        except urllib.error.HTTPError as exc:
+            body = _decode_body(exc.read(8192))
+            try:
+                message = json.loads(body).get("error", body)
+            except Exception:
+                message = body[:500]
+            print("wbexec: HTTP %s: %s" % (exc.code, message), file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print("wbexec: export request failed: %s" % exc, file=sys.stderr)
+            return 1
+        if not isinstance(response, dict) or not response.get("path"):
+            print("wbexec: unexpected export response", file=sys.stderr)
+            return 1
+        remote_archive = response["path"]
+        local = args.output or os.path.basename(remote_archive.rstrip("/")) or "export"
+        manifest_local = local + ".manifest.json"
+        checksums_local = local + ".sha256"
+        downloaded_manifest = None
+        downloaded_checksums = None
+        try:
+            size, resumed_from = _download_file(
+                opener,
+                origin,
+                remote_archive,
+                local,
+                timeout=args.timeout + 15,
+                token=args.token,
+                resume=not args.no_resume,
+            )
+            if response.get("manifest_path"):
+                _download_file(
+                    opener,
+                    origin,
+                    response["manifest_path"],
+                    manifest_local,
+                    timeout=args.timeout + 15,
+                    token=args.token,
+                    resume=False,
+                )
+                downloaded_manifest = manifest_local
+            if response.get("checksums_path"):
+                _download_file(
+                    opener,
+                    origin,
+                    response["checksums_path"],
+                    checksums_local,
+                    timeout=args.timeout + 15,
+                    token=args.token,
+                    resume=False,
+                )
+                downloaded_checksums = checksums_local
+        except urllib.error.HTTPError as exc:
+            body = _decode_body(exc.read(8192))
+            try:
+                message = json.loads(body).get("error", body)
+            except Exception:
+                message = body[:500]
+            print("wbexec: HTTP %s: %s" % (exc.code, message), file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print("wbexec: export download failed: %s" % exc, file=sys.stderr)
+            return 1
+        if args.json:
+            result = dict(response)
+            result.update({
+                "ok": True,
+                "local_path": local,
+                "local_manifest_path": downloaded_manifest,
+                "local_checksums_path": downloaded_checksums,
+                "downloaded_size": size,
+            })
+            if resumed_from:
+                result["resumed_from"] = resumed_from
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(
+                "exported %s (%s bytes, %s files) -> %s"
+                % (response.get("format"), response.get("size"), response.get("files"), local)
+            )
+            if resumed_from:
+                print("downloaded %d bytes (resumed from %d)" % (size, resumed_from))
+            if downloaded_manifest:
+                print("manifest: %s" % downloaded_manifest)
+            if downloaded_checksums:
+                print("checksums: %s" % downloaded_checksums)
+        return 0
 
     if args.upload:
         remote = args.remote or os.path.basename(args.upload)

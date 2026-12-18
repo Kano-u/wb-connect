@@ -137,6 +137,25 @@ curl -sS "$BASE/__jobs/<id>/artifacts/dist/app.js"   # 下载产物（支持 Ran
 - `client/wbexec.py` 自动探测能力：新服务端使用 `cmd_gzip_base64`，旧服务端回退到 shell 包装的 `cmd`；
   可用 `WB_EXEC_PROTOCOL=legacy` 强制旧协议。
 
+## 快照与导出（D1）
+
+```bash
+# 显式导出目录/文件（format: tar.gz 默认 / tar / tar.zst；tar.zst 需沙箱安装 zstd）
+python client/wbexec.py --url "$LINK" --export /workspace/project --export /workspace/etc \
+  --format tar.zst --output project.tar.zst
+# 本地校验并解包
+sha256sum -c project.tar.zst.sha256
+tar --zstd -xf project.tar.zst
+sha256sum -c .wb-export/SHA256SUMS
+```
+
+- `POST /__export`（别名 `/export`）接受 JSON `{paths: [...], format?, output?}`；仅导出显式列出的路径，要求非空、最多 32 项、去重且互不嵌套，拒绝文件系统根目录与 `.wb-export` 保留名，**不会默认扫描整个沙箱**。
+- 归档顶层使用各源 basename；包内固定包含 `.wb-export/manifest.json`（schema 1、源列表、汇总、逐项类型/大小/SHA-256/权限/mtime）和 `.wb-export/SHA256SUMS`（覆盖所有普通文件，兼容 `sha256sum -c`）。
+- 归档旁生成 `<archive>.manifest.json`（附加归档 `name`/`size`/`sha256`）与 `<archive>.sha256`（校验归档自身）。省略 `output` 时写入 `WB_PACKS_DIR`；目标或 sidecar 已存在返回 `409`，不覆盖。
+- 不跟随目录内符号链接（按链接归档并记录 `link_target`），跳过特殊文件并记入 `skipped`；`WB_SNAPSHOT_TIMEOUT`（默认 600 秒）限制单次导出，超时返回 `504`，取消/失败清理临时文件与半成品。
+- 导出只在沙箱本地生成文件，不自动上传到任何远端；增量/加密或远端同步需求出现时再评估 `restic`/`rclone`。
+  导出大目录时可加 `--timeout 600`；客户端 HTTP 超时随 `--timeout` 增加，服务端另有 `WB_SNAPSHOT_TIMEOUT` 限制。
+
 ## 服务清单（schema 2）
 
 除了手写 `ROUTES_DIR/*.conf`，可以用 JSON 服务清单登记 HTTP 服务。清单路径由 `SERVICES_FILE` 配置，
@@ -263,7 +282,8 @@ python3 -m unittest discover -s tests -v      # wbstack 单元测试（跨平台
 python3 tests/smoke_stack.py
 ```
 
-冒烟测试覆盖：控制面 exec/upload/download、流式上传校验与 Range 下载、目录打包与任务产物、压缩命令协议、
+冒烟测试覆盖：控制面 exec/upload/download、流式上传校验与 Range 下载、目录打包与任务产物、显式目录导出与清单/校验和、
+压缩命令协议、
 异步任务创建/查询/取消/失败/日志、`/sw.js`、钩子与令牌轮换、路由前缀剥离、WebSocket 升级头、未知路径 404、
 `reload` 生效与失败保留旧配置、配置版本头、`PENDING` 状态、重复路由拒绝、日志轮转与重开、`diagnostics`，
 以及服务清单生成路由/入口列表、与手写路由共存和清单校验报错，以及工作台静态页面与 `workbench-api`

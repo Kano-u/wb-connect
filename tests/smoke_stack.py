@@ -14,6 +14,7 @@ import base64
 import gzip
 import hashlib
 import http.client
+import io
 import json
 import os
 import shutil
@@ -451,6 +452,116 @@ def phase_b5_protocol(env, request):
     expect(result.returncode == 0 and result.stdout == "你好-B5-ok",
            "client compressed exec failed: rc=%s out=%r err=%r" %
            (result.returncode, result.stdout, result.stderr))
+
+
+def phase_d1_export(tmp, request):
+    """D1: explicit directory export with manifest, checksums and tar.zst."""
+    src = tmp / "export-src"
+    proj = src / "proj"
+    etc = src / "etc"
+    (proj / "sub").mkdir(parents=True, exist_ok=True)
+    etc.mkdir(parents=True, exist_ok=True)
+    (proj / "a.txt").write_text("alpha", encoding="utf-8")
+    (proj / "sub" / "b.txt").write_text("beta", encoding="utf-8")
+    (etc / "app.conf").write_text("key=value\n", encoding="utf-8")
+    out_dir = tmp / "export-out"
+    out_dir.mkdir()
+    output = out_dir / "proj-etc.tar.gz"
+    status, _, data = request(
+        "/__export", "POST", {"Content-Type": "application/json"},
+        json.dumps({
+            "paths": [str(proj), str(etc)],
+            "format": "tar.gz",
+            "output": str(output),
+        }).encode(),
+    )
+    expect(status == 200, "export failed: %s %s" % (status, data))
+    result = json.loads(data)
+    expect(output.exists() and result["format"] == "tar.gz" and
+           result["size"] == output.stat().st_size,
+           "export result wrong: %s" % result)
+    expect(result["sha256"] == hashlib.sha256(output.read_bytes()).hexdigest(),
+           "export archive checksum mismatch: %s" % result)
+    expect(result["files"] == 3 and result["directories"] == 3,
+           "export summary wrong: %s" % result)
+    manifest_path = Path(result["manifest_path"])
+    checksums_path = Path(result["checksums_path"])
+    expect(manifest_path.exists() and checksums_path.exists(), "export sidecars missing")
+    expect(checksums_path.read_text(encoding="utf-8").strip() ==
+           "%s  %s" % (result["sha256"], output.name),
+           "export checksum sidecar wrong")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    expect(manifest.get("schema") == 1 and
+           manifest.get("archive", {}).get("sha256") == result["sha256"],
+           "export sidecar manifest wrong: %s" % manifest)
+    with tarfile.open(output, "r:gz") as tf:
+        names = {
+            member.name: tf.extractfile(member).read()
+            for member in tf.getmembers() if member.isfile()
+        }
+    expect(set(names) == {
+        "proj/a.txt", "proj/sub/b.txt", "etc/app.conf",
+        ".wb-export/manifest.json", ".wb-export/SHA256SUMS",
+    }, "export archive contents wrong: %s" % sorted(names))
+    embedded = json.loads(names[".wb-export/manifest.json"])
+    expect(embedded.get("schema") == 1 and "archive" not in embedded,
+           "embedded manifest wrong: %s" % embedded)
+    sums = names[".wb-export/SHA256SUMS"].decode("utf-8")
+    for entry in embedded["entries"]:
+        if entry["type"] != "file":
+            continue
+        file_bytes = names[entry["path"]]
+        expect(entry["sha256"] == hashlib.sha256(file_bytes).hexdigest(),
+               "manifest checksum wrong for %s" % entry["path"])
+        expect("%s  %s" % (entry["sha256"], entry["path"]) in sums,
+               "SHA256SUMS missing %s" % entry["path"])
+
+    # Archive download and local extraction must work.
+    status, _, archive_bytes = request("/__download?path=%s" % output)
+    expect(status == 200 and archive_bytes == output.read_bytes(), "export download failed")
+    local = tmp / "export-local"
+    local.mkdir()
+    local_archive = local / output.name
+    local_archive.write_bytes(archive_bytes)
+    with tarfile.open(local_archive, "r:gz") as tf:
+        tf.extractall(local / "unpacked")
+    expect((local / "unpacked" / "proj" / "a.txt").read_bytes() == b"alpha",
+           "export unpack failed")
+
+    if shutil.which("zstd"):
+        zst = out_dir / "proj.tar.zst"
+        status, _, data = request(
+            "/__export", "POST", {"Content-Type": "application/json"},
+            json.dumps({"paths": [str(proj)], "format": "tar.zst", "output": str(zst)}).encode(),
+        )
+        expect(status == 200, "zstd export failed: %s %s" % (status, data))
+        raw = zst.read_bytes()
+        expect(len(raw) >= 4 and raw[:4] == b"\x28\xb5\x2f\xfd", "zstd magic wrong")
+        tar_bytes = subprocess.run(
+            ["zstd", "-dc", str(zst)], check=True, stdout=subprocess.PIPE,
+        ).stdout
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+            znames = {member.name for member in tf.getmembers() if member.isfile()}
+        expect({"proj/a.txt", "proj/sub/b.txt", ".wb-export/manifest.json"} <= znames,
+               "zstd archive contents wrong: %s" % sorted(znames))
+    else:
+        print("SKIP: zstd not available; tar.zst export not exercised")
+
+    status, _, data = request(
+        "/__export", "POST", {"Content-Type": "application/json"},
+        json.dumps({"paths": []}).encode(),
+    )
+    expect(status == 400, "empty export paths should be 400: %s %s" % (status, data))
+    status, _, data = request(
+        "/__export", "POST", {"Content-Type": "application/json"},
+        json.dumps({"paths": [str(proj)], "output": str(proj / "inside.tar.gz")}).encode(),
+    )
+    expect(status == 400, "export inside source should be 400: %s %s" % (status, data))
+    status, _, data = request(
+        "/__export", "POST", {"Content-Type": "application/json"},
+        json.dumps({"paths": [str(src / "missing")]}).encode(),
+    )
+    expect(status == 404, "missing export source should be 404: %s %s" % (status, data))
 
 
 def phase_a_checks(tmp, routes, stack, request):
@@ -1005,6 +1116,7 @@ location /api/ {
         phase_b5_protocol(env, request)
         phase_c1_services(tmp, stack, request)
         phase_c2_workbench(tmp, stack, request)
+        phase_d1_export(tmp, request)
         phase_a_checks(tmp, routes, stack, request)
 
         print("SMOKE OK")
