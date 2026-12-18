@@ -616,21 +616,31 @@ def phase_c1_services(tmp, stack, request):
     services = [{
         "name": "svc",
         "title": "Mock Service",
-        "path": "/svc/",
+        "public_paths": ["/svc/", "/svc2/"],
         "upstream": "127.0.0.1:%d" % APP_PORT,
         "websocket": True,
         "health": {"type": "http", "url": "http://127.0.0.1:%d/healthz" % APP_PORT},
         "auth": {"hook": "/_internal/login"},
+        "route": {"mode": "generated"},
+    }, {
+        "name": "manual",
+        "title": "Manual Route",
+        "public_paths": ["/manual/"],
+        "upstream": "127.0.0.1:%d" % APP_PORT,
+        "route": {"mode": "manual"},
     }]
-    manifest.write_text(json.dumps({"services": services}, indent=2), encoding="utf-8")
+    manifest.write_text(json.dumps({"schema": 2, "services": services}, indent=2), encoding="utf-8")
 
     result = stack("reload")
     expect("reloaded nginx" in result.stdout and "config" in result.stdout,
            "manifest service reload failed: %s" % result.stdout)
     expect((state / "rendered-services.d" / "svc.conf").exists(),
            "generated service route missing")
+    expect(not (state / "rendered-services.d" / "manual.conf").exists(),
+           "manual service entry must not generate a route")
     generated = (state / "rendered-services.d" / "svc.conf").read_text(encoding="utf-8")
-    expect("location /svc/ {" in generated and "auth_request /_internal/login;" in generated
+    expect("location /svc/ {" in generated and "location /svc2/ {" in generated
+           and "auth_request /_internal/login;" in generated
            and "proxy_pass http://127.0.0.1:%d;" % APP_PORT in generated
            and "proxy_set_header Upgrade $http_upgrade;" in generated,
            "generated service route content wrong: %s" % generated)
@@ -643,15 +653,24 @@ def phase_c1_services(tmp, stack, request):
 
     index = json.loads((state / "services-index.json").read_text(encoding="utf-8"))
     status_json = json.loads((state / "status.json").read_text(encoding="utf-8"))
-    expect(index["config_hash"] == status_json["config_hash"]
+    expect(index["schema"] == 2 and index["config_hash"] == status_json["config_hash"]
            and index["source"] == str(manifest)
-           and len(index["services"]) == 1,
+           and len(index["services"]) == 2,
            "services-index.json wrong: %s" % index)
     entry = index["services"][0]
     expect(entry["name"] == "svc" and entry["title"] == "Mock Service"
-           and entry["path"] == "/svc/" and entry["websocket"] is True
+           and entry["public_paths"] == ["/svc/", "/svc2/"]
+           and entry["websocket"] is True
+           and entry["route_mode"] == "generated"
+           and entry["generated_route"] == "rendered-services.d/svc.conf"
+           and "route" not in entry
            and entry["auth"] == {"hook": "/_internal/login"},
            "service entry wrong: %s" % entry)
+    manual_entry = index["services"][1]
+    expect(manual_entry["name"] == "manual" and manual_entry["route_mode"] == "manual"
+           and manual_entry["generated_route"] is None
+           and manual_entry["public_paths"] == ["/manual/"],
+           "manual service entry wrong: %s" % manual_entry)
 
     cookie_name = "app-auth-" + base64.urlsafe_b64encode(
         hashlib.sha256(SANDBOX_HOST.encode("utf-8")).digest()
@@ -675,18 +694,19 @@ def phase_c1_services(tmp, stack, request):
 
     # Manifest errors are reported at render time and leave the running config active.
     duplicate = services + [{
-        "name": "other", "path": "/other/", "upstream": "127.0.0.1:%d" % APP_PORT,
+        "name": "other", "public_paths": ["/svc/"], "upstream": "127.0.0.1:%d" % APP_PORT,
+        "route": {"mode": "generated"},
     }]
-    manifest.write_text(json.dumps({"services": duplicate}, indent=2), encoding="utf-8")
+    manifest.write_text(json.dumps({"schema": 2, "services": duplicate}, indent=2), encoding="utf-8")
     result = stack("reload", check=False)
-    expect(result.returncode != 0 and "duplicate upstream port" in result.stdout
+    expect(result.returncode != 0 and "duplicate public path" in result.stdout
            and "svc" in result.stdout and "other" in result.stdout
            and str(manifest) in result.stdout,
-           "duplicate manifest port must fail reload with clear error: %s" % result.stdout)
+           "duplicate manifest path must fail reload with clear error: %s" % result.stdout)
     status, _, data = request("/svc/hello", headers={"Cookie": "%s=abc" % cookie_name})
     expect(status == 200 and json.loads(data)["path"] == "/svc/hello",
            "running service must survive rejected manifest")
-    manifest.write_text(json.dumps({"services": services}, indent=2), encoding="utf-8")
+    manifest.write_text(json.dumps({"schema": 2, "services": services}, indent=2), encoding="utf-8")
 
 
 def phase_c2_workbench(tmp, stack, request):
@@ -872,7 +892,7 @@ location /api/ {
 
     cfg = tmp / "wb.env"
     manifest = tmp / "services.json"
-    manifest.write_text(json.dumps({"services": []}), encoding="utf-8")
+    manifest.write_text(json.dumps({"schema": 2, "services": []}), encoding="utf-8")
     cfg.write_text(
         "\n".join([
             "WB_BIND=127.0.0.1",

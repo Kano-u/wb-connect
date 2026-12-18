@@ -355,7 +355,7 @@ class DiagnosticsTests(StackFixture):
 class ServiceManifestTests(StackFixture):
     def write_manifest(self, services):
         path = self.tmp / "services.json"
-        path.write_text(json.dumps({"services": services}, indent=2), encoding="utf-8")
+        path.write_text(json.dumps({"schema": 2, "services": services}, indent=2), encoding="utf-8")
         self.cfg["SERVICES_FILE"] = str(path)
         return path
 
@@ -368,17 +368,19 @@ class ServiceManifestTests(StackFixture):
             {
                 "name": "jupyter",
                 "title": "Jupyter Lab",
-                "path": "/jupyter/",
+                "public_paths": ["/jupyter/"],
                 "upstream": "127.0.0.1:8888",
                 "websocket": True,
                 "health": {"type": "http", "url": "http://127.0.0.1:8888/api/status"},
                 "auth": {"hook": "/_internal/jupyter-auth"},
+                "route": {"mode": "generated"},
             },
             {
                 "name": "notes",
                 "title": "Notes",
-                "path": "/notes/",
+                "public_paths": ["/notes/", "/api/notes/"],
                 "upstream": "http://localhost:9999",
+                "route": {"mode": "generated"},
             },
         ])
 
@@ -390,9 +392,12 @@ class ServiceManifestTests(StackFixture):
         self.assertIn("proxy_set_header Upgrade $http_upgrade;", jupyter)
         self.assertIn("proxy_set_header Connection $connection_upgrade;", jupyter)
         self.assertIn("proxy_set_header X-Forwarded-Proto https;", jupyter)
-        self.assertNotIn("Upgrade", built.files["rendered-services.d/notes.conf"])
-        self.assertIn('proxy_set_header Connection "";', built.files["rendered-services.d/notes.conf"])
-        self.assertIn("proxy_pass http://localhost:9999;", built.files["rendered-services.d/notes.conf"])
+        notes = built.files["rendered-services.d/notes.conf"]
+        self.assertIn("location /notes/ {", notes)
+        self.assertIn("location /api/notes/ {", notes)
+        self.assertNotIn("Upgrade", notes)
+        self.assertIn('proxy_set_header Connection "";', notes)
+        self.assertIn("proxy_pass http://localhost:9999;", notes)
 
         hooks_conf = built.files["rendered-services.d/_hooks.conf"]
         self.assertIn("location = /_internal/jupyter-auth {", hooks_conf)
@@ -406,25 +411,28 @@ class ServiceManifestTests(StackFixture):
         self.assertTrue((self.state / "rendered-routes.d" / "manual.conf").exists())
 
         index = json.loads((self.state / "services-index.json").read_text(encoding="utf-8"))
-        self.assertEqual(index["schema"], 1)
+        self.assertEqual(index["schema"], 2)
         self.assertEqual(index["config_hash"], built.digest)
         self.assertEqual(index["source"], str(manifest))
         self.assertEqual([item["name"] for item in index["services"]], ["jupyter", "notes"])
         entry = index["services"][0]
         self.assertEqual(entry["title"], "Jupyter Lab")
-        self.assertEqual(entry["path"], "/jupyter/")
+        self.assertEqual(entry["public_paths"], ["/jupyter/"])
         self.assertEqual(entry["upstream"], "127.0.0.1:8888")
         self.assertIs(entry["websocket"], True)
         self.assertEqual(entry["health"], {"type": "http", "url": "http://127.0.0.1:8888/api/status"})
         self.assertEqual(entry["auth"], {"hook": "/_internal/jupyter-auth"})
-        self.assertEqual(entry["route"], "rendered-services.d/jupyter.conf")
+        self.assertEqual(entry["route_mode"], "generated")
+        self.assertEqual(entry["generated_route"], "rendered-services.d/jupyter.conf")
         self.assertEqual(index["services"][1]["title"], "Notes")
+        self.assertEqual(index["services"][1]["public_paths"], ["/notes/", "/api/notes/"])
         self.assertIsNone(index["services"][1]["health"])
         self.assertIsNone(index["services"][1]["auth"])
 
-        # Config version changes with the manifest and stale generated routes are removed.
-        manifest.write_text(json.dumps({"services": [{
-            "name": "notes", "path": "/notes/", "upstream": "http://localhost:9999",
+        # Config version changes with generated routes and stale files are removed.
+        manifest.write_text(json.dumps({"schema": 2, "services": [{
+            "name": "notes", "public_paths": ["/notes/"], "upstream": "http://localhost:9999",
+            "route": {"mode": "generated"},
         }]}), encoding="utf-8")
         rebuilt = wbstack.render(self.cfg)
         self.assertNotEqual(built.digest, rebuilt.digest)
@@ -432,10 +440,57 @@ class ServiceManifestTests(StackFixture):
         self.assertFalse((self.state / "rendered-services.d" / "jupyter.conf").exists())
         self.assertFalse((self.state / "rendered-services.d" / "_hooks.conf").exists())
 
+    def test_manual_entries_are_catalog_only_and_may_use_root(self):
+        self.hooks.write_text(json.dumps({
+            "hooks": {"/_internal/manual-auth": {"type": "cookie-login", "token_file": "/tmp/token"}}
+        }), encoding="utf-8")
+        manifest = self.write_manifest([
+            {
+                "name": "rootapp",
+                "title": "Root App",
+                "public_paths": ["/"],
+                "upstream": "127.0.0.1:8001",
+                "route": {"mode": "manual"},
+            },
+            {
+                "name": "dsh",
+                "public_paths": ["/dsh/"],
+                "upstream": "127.0.0.1:8001",
+                "websocket": True,
+                "auth": {"hook": "/_internal/manual-auth"},
+                "route": {"mode": "manual"},
+            },
+        ])
+        built = self.build()
+        self.assertFalse(any(name.startswith("rendered-services.d/") for name in built.files))
+        self.assertNotIn("rendered-services.d/_hooks.conf", built.files)
+        rendered = wbstack.render(self.cfg)
+        index = json.loads((self.state / "services-index.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["source"], str(manifest))
+        self.assertEqual([item["name"] for item in index["services"]], ["rootapp", "dsh"])
+        root_entry = index["services"][0]
+        self.assertEqual(root_entry["public_paths"], ["/"])
+        self.assertEqual(root_entry["route_mode"], "manual")
+        self.assertIsNone(root_entry["generated_route"])
+        self.assertEqual(index["services"][1]["auth"], {"hook": "/_internal/manual-auth"})
+        self.assertNotIn("rendered-services.d/rootapp.conf", rendered.files)
+
+    def test_duplicate_upstream_ports_are_allowed(self):
+        self.write_manifest([
+            {"name": "first", "public_paths": ["/first/"], "upstream": "127.0.0.1:8888",
+             "route": {"mode": "generated"}},
+            {"name": "second", "public_paths": ["/second/"], "upstream": "127.0.0.2:8888",
+             "route": {"mode": "generated"}},
+        ])
+        built = self.build()
+        self.assertIn("location /first/ {", built.files["rendered-services.d/first.conf"])
+        self.assertIn("location /second/ {", built.files["rendered-services.d/second.conf"])
+
     def test_manifest_null_optional_fields_and_ipv6_upstream(self):
         self.write_manifest([
-            {"name": "v6", "path": "/v6/", "upstream": "[::1]:9000",
-             "title": "IPv6", "websocket": False, "health": None, "auth": None},
+            {"name": "v6", "public_paths": ["/v6/"], "upstream": "[::1]:9000",
+             "title": "IPv6", "websocket": False, "health": None, "auth": None,
+             "route": {"mode": "generated"}},
         ])
         built = self.build()
         self.assertIn("proxy_pass http://[::1]:9000;", built.files["rendered-services.d/v6.conf"])
@@ -445,6 +500,7 @@ class ServiceManifestTests(StackFixture):
         built = wbstack.render(self.cfg)
         self.assertFalse(any(name.startswith("rendered-services.d/") for name in built.files))
         index = json.loads((self.state / "services-index.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["schema"], 2)
         self.assertEqual(index["services"], [])
         self.assertEqual(index["config_hash"], built.digest)
 
@@ -465,8 +521,8 @@ class ServiceManifestTests(StackFixture):
             "hooks": {"/_internal/login": {"type": "cookie-login", "token_file": "/tmp/t"}}
         }), encoding="utf-8")
         self.write_manifest([
-            {"name": "app", "path": "/app/", "upstream": "127.0.0.1:8080",
-             "auth": {"hook": "/_internal/login"}},
+            {"name": "app", "public_paths": ["/app/"], "upstream": "127.0.0.1:8080",
+             "auth": {"hook": "/_internal/login"}, "route": {"mode": "generated"}},
         ])
         built = self.build()
         self.assertNotIn("rendered-services.d/_hooks.conf", built.files)
@@ -475,7 +531,8 @@ class ServiceManifestTests(StackFixture):
     def test_manifest_location_conflict_with_handwritten_route_names_both(self):
         self.write_route("app.conf", "location /app/ { return 200 manual; }\n")
         manifest = self.write_manifest([
-            {"name": "app", "path": "/app/", "upstream": "127.0.0.1:8080"},
+            {"name": "app", "public_paths": ["/app/"], "upstream": "127.0.0.1:8080",
+             "route": {"mode": "generated"}},
         ])
         with self.assertRaises(wbstack.ConfigError) as ctx:
             self.build()
@@ -487,8 +544,10 @@ class ServiceManifestTests(StackFixture):
 
     def test_duplicate_names_rejected_with_source_and_services(self):
         manifest = self.write_manifest([
-            {"name": "app", "path": "/one/", "upstream": "127.0.0.1:8001"},
-            {"name": "app", "path": "/two/", "upstream": "127.0.0.1:8002"},
+            {"name": "app", "public_paths": ["/one/"], "upstream": "127.0.0.1:8001",
+             "route": {"mode": "generated"}},
+            {"name": "app", "public_paths": ["/two/"], "upstream": "127.0.0.1:8002",
+             "route": {"mode": "generated"}},
         ])
         with self.assertRaises(wbstack.ConfigError) as ctx:
             self.build()
@@ -498,31 +557,60 @@ class ServiceManifestTests(StackFixture):
         self.assertIn("services[0]", message)
         self.assertIn("services[1]", message)
 
-    def test_duplicate_paths_rejected_including_trailing_slash_variant(self):
+    def test_duplicate_public_paths_rejected_including_trailing_slash_variant(self):
         manifest = self.write_manifest([
-            {"name": "alpha", "path": "/app/", "upstream": "127.0.0.1:8001"},
-            {"name": "beta", "path": "/app", "upstream": "127.0.0.1:8002"},
+            {"name": "alpha", "public_paths": ["/app/"], "upstream": "127.0.0.1:8001",
+             "route": {"mode": "manual"}},
+            {"name": "beta", "public_paths": ["/app"], "upstream": "127.0.0.1:8002",
+             "route": {"mode": "manual"}},
         ])
         with self.assertRaises(wbstack.ConfigError) as ctx:
             self.build()
         message = str(ctx.exception)
         self.assertIn(str(manifest), message)
-        self.assertIn("duplicate path", message)
+        self.assertIn("duplicate public path", message)
         self.assertIn('service "alpha"', message)
         self.assertIn('service "beta"', message)
 
-    def test_duplicate_upstream_ports_rejected_across_hosts(self):
-        manifest = self.write_manifest([
-            {"name": "first", "path": "/first/", "upstream": "127.0.0.1:8888"},
-            {"name": "second", "path": "/second/", "upstream": "127.0.0.2:8888"},
+    def test_duplicate_public_path_within_one_service_rejected(self):
+        self.write_manifest([
+            {"name": "alpha", "public_paths": ["/app/", "/app"], "upstream": "127.0.0.1:8001",
+             "route": {"mode": "manual"}},
         ])
         with self.assertRaises(wbstack.ConfigError) as ctx:
             self.build()
         message = str(ctx.exception)
-        self.assertIn(str(manifest), message)
-        self.assertIn("duplicate upstream port 8888", message)
-        self.assertIn('service "first"', message)
-        self.assertIn('service "second"', message)
+        self.assertIn("duplicate public path", message)
+        self.assertIn('within service "alpha"', message)
+
+    def test_generated_service_rejects_root_and_reserved_paths(self):
+        self.write_manifest([
+            {"name": "root", "public_paths": ["/"], "upstream": "127.0.0.1:8001",
+             "route": {"mode": "generated"}},
+            {"name": "ctl", "public_paths": ["/healthz", "/workbench/x", "/_internal/a", "/__exec"],
+             "upstream": "127.0.0.1:8002", "route": {"mode": "manual"}},
+        ])
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn('generated service cannot own root path "/"', message)
+        self.assertIn("reserved by the gateway", message)
+        self.assertIn("/healthz", message)
+        self.assertIn("/workbench/x", message)
+        self.assertIn("/_internal/a", message)
+        self.assertIn("/__exec", message)
+
+    def test_manifest_schema_1_is_rejected_with_migration_hint(self):
+        path = self.tmp / "services.json"
+        path.write_text(json.dumps({"services": [{
+            "name": "old", "path": "/old/", "upstream": "127.0.0.1:8001",
+        }]}), encoding="utf-8")
+        self.cfg["SERVICES_FILE"] = str(path)
+        with self.assertRaises(wbstack.ConfigError) as ctx:
+            self.build()
+        message = str(ctx.exception)
+        self.assertIn('"schema" must be 2', message)
+        self.assertIn('"path" was replaced by "public_paths"', message)
 
     def test_manifest_validation_errors_name_source_and_entry(self):
         path = self.tmp / "services.json"
@@ -533,13 +621,14 @@ class ServiceManifestTests(StackFixture):
         self.assertIn("not valid JSON", str(ctx.exception))
         self.assertIn(str(path), str(ctx.exception))
 
-        path.write_text(json.dumps({"services": [
-            {"name": "bad name", "title": "", "path": "relative",
+        path.write_text(json.dumps({"schema": 2, "services": [
+            {"name": "bad name", "title": "", "public_paths": ["relative"],
              "upstream": "127.0.0.1", "websocket": "yes", "extra": 1,
              "health": {"type": "tcp", "url": "x"},
-             "auth": {"hook": "no-slash"}},
+             "auth": {"hook": "no-slash"}, "route": {"mode": "bogus"}},
             "not-an-object",
-            {"name": "ok", "path": "/", "upstream": "ftp://localhost:21/path"},
+            {"name": "ok", "public_paths": [], "upstream": "ftp://localhost:21/path",
+             "route": {"mode": "manual"}},
         ]}), encoding="utf-8")
         with self.assertRaises(wbstack.ConfigError) as ctx:
             self.build()
@@ -549,7 +638,8 @@ class ServiceManifestTests(StackFixture):
         for needle in (
             "invalid service name", "title", "invalid path", "port is required",
             "websocket", "unknown field", "unsupported health type", "auth.hook",
-            "must be an object", "scheme must be http or https",
+            "route.mode", "must be an object", "scheme must be http or https",
+            "public_paths",
         ):
             self.assertIn(needle, message)
         self.assertIn("services[1]", message)
@@ -558,10 +648,12 @@ class ServiceManifestTests(StackFixture):
     def test_unknown_top_level_and_health_url_validation(self):
         path = self.tmp / "services.json"
         path.write_text(json.dumps({
+            "schema": 2,
             "service": [],
             "services": [{
-                "name": "web", "path": "/web/", "upstream": "127.0.0.1:8080",
+                "name": "web", "public_paths": ["/web/"], "upstream": "127.0.0.1:8080",
                 "health": {"type": "HTTP", "url": "not-a-url"},
+                "route": {"mode": "generated"},
             }],
         }), encoding="utf-8")
         self.cfg["SERVICES_FILE"] = str(path)
@@ -576,7 +668,7 @@ class ServiceManifestTests(StackFixture):
 class WorkbenchTests(StackFixture):
     def write_manifest(self, services):
         path = self.tmp / "services.json"
-        path.write_text(json.dumps({"services": services}, indent=2), encoding="utf-8")
+        path.write_text(json.dumps({"schema": 2, "services": services}, indent=2), encoding="utf-8")
         self.cfg["SERVICES_FILE"] = str(path)
         return path
 
@@ -623,9 +715,16 @@ class WorkbenchTests(StackFixture):
             {
                 "name": "jupyter",
                 "title": "Jupyter Lab",
-                "path": "/jupyter/",
+                "public_paths": ["/jupyter/"],
                 "upstream": "127.0.0.1:8888",
                 "websocket": True,
+                "route": {"mode": "generated"},
+            },
+            {
+                "name": "dsh",
+                "public_paths": ["/dsh/"],
+                "upstream": "127.0.0.1:3080",
+                "route": {"mode": "manual"},
             },
         ])
         port = self.start_api()
@@ -640,12 +739,16 @@ class WorkbenchTests(StackFixture):
         self.assertEqual(status, 200)
         payload = json.loads(body)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["schema"], 1)
+        self.assertEqual(payload["schema"], 2)
         self.assertEqual(payload["config_hash"], built.digest)
         self.assertEqual(payload["source"], str(manifest))
-        self.assertEqual([item["name"] for item in payload["services"]], ["jupyter"])
+        self.assertEqual([item["name"] for item in payload["services"]], ["jupyter", "dsh"])
         self.assertEqual(payload["services"][0]["title"], "Jupyter Lab")
+        self.assertEqual(payload["services"][0]["public_paths"], ["/jupyter/"])
+        self.assertEqual(payload["services"][0]["route_mode"], "generated")
         self.assertIs(payload["services"][0]["websocket"], True)
+        self.assertEqual(payload["services"][1]["route_mode"], "manual")
+        self.assertIsNone(payload["services"][1]["generated_route"])
 
         status, _, body = self.api_request(port, "HEAD", "/api/services")
         self.assertEqual(status, 200)

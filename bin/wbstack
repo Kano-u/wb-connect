@@ -642,11 +642,19 @@ def read_routes(routes_src):
     return files, warnings
 
 
-SERVICE_FIELDS = {"name", "title", "path", "upstream", "websocket", "health", "auth"}
+SERVICE_FIELDS = {"name", "title", "public_paths", "upstream", "websocket", "health", "auth", "route"}
+ROUTE_FIELDS = {"mode"}
+ROUTE_MODES = ("manual", "generated")
 HEALTH_FIELDS = {"type", "url"}
 AUTH_FIELDS = {"hook"}
 SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 UPSTREAM_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+RESERVED_PUBLIC_PATHS = (
+    "/healthz", "/sw.js", "/workbench", "/_internal",
+    "/__status", "/__exec", "/exec", "/__capabilities", "/capabilities",
+    "/__pack", "/pack", "/__upload", "/upload", "/__download", "/download",
+    "/__jobs", "/jobs",
+)
 
 
 def valid_manifest_path(value, allow_root=True):
@@ -658,6 +666,23 @@ def valid_manifest_path(value, allow_root=True):
         if ch.isspace() or not ch.isprintable() or ch in ';{}"\'\\#$?':
             return False
     return True
+
+
+def normalize_public_path(value):
+    return value.rstrip("/") or "/"
+
+
+def reserved_manifest_path(value):
+    if not isinstance(value, str) or not value.startswith("/"):
+        return None
+    key = normalize_public_path(value)
+    if key.startswith("/__"):
+        return "/__*"
+    for reserved in RESERVED_PUBLIC_PATHS:
+        rkey = normalize_public_path(reserved)
+        if key == rkey or key.startswith(rkey + "/"):
+            return reserved
+    return None
 
 
 def parse_manifest_upstream(value):
@@ -709,14 +734,18 @@ def load_services_manifest(cfg):
     except ValueError as exc:
         raise ConfigError("services manifest is not valid JSON: %s: %s" % (source, exc))
     if not isinstance(data, dict):
-        raise ConfigError('services manifest %s must be a JSON object with a "services" list' % source)
+        raise ConfigError('services manifest %s must be a JSON object with "schema": 2 and a "services" list' % source)
 
     errors = []
-    unknown_top = sorted(set(data) - {"services"})
+    unknown_top = sorted(set(data) - {"schema", "services"})
     if unknown_top:
-        errors.append('%s: unknown top-level field(s): %s (allowed: "services")'
+        errors.append('%s: unknown top-level field(s): %s (allowed: "schema", "services")'
                       % (source, ", ".join(unknown_top)))
-    entries = data.get("services", [])
+    schema = data.get("schema")
+    if type(schema) is not int or schema != 2:
+        errors.append('%s: "schema" must be 2 (got %r); schema 1 manifests are not supported: '
+                      'use "public_paths" and "route"' % (source, schema))
+    entries = data.get("services")
     if not isinstance(entries, list):
         errors.append('%s: "services" must be a list' % source)
         entries = []
@@ -732,6 +761,8 @@ def load_services_manifest(cfg):
         if unknown:
             item_errors.append("%s: unknown field(s): %s (allowed: %s)"
                                % (where, ", ".join(unknown), ", ".join(sorted(SERVICE_FIELDS))))
+        if "path" in item:
+            item_errors.append('%s: "path" was replaced by "public_paths" (schema 2)' % where)
 
         name = item.get("name")
         if not isinstance(name, str) or not name:
@@ -748,13 +779,53 @@ def load_services_manifest(cfg):
         else:
             title = title.strip()
 
-        path_value = item.get("path")
-        if not isinstance(path_value, str) or not path_value:
-            item_errors.append('%s: missing required field "path"' % where)
-            path_value = None
-        elif not valid_manifest_path(path_value, allow_root=False):
-            item_errors.append('%s: invalid path %r (must be an absolute URL path other than "/")'
-                               % (where, path_value))
+        route_mode = None
+        route = item.get("route")
+        if not isinstance(route, dict):
+            item_errors.append('%s: missing required field "route" '
+                               '(object with "mode": "manual" or "generated")' % where)
+        else:
+            unknown_route = sorted(set(route) - ROUTE_FIELDS)
+            if unknown_route:
+                item_errors.append("%s: route has unknown field(s): %s (allowed: %s)"
+                                   % (where, ", ".join(unknown_route), ", ".join(sorted(ROUTE_FIELDS))))
+            mode = route.get("mode")
+            if not isinstance(mode, str) or mode not in ROUTE_MODES:
+                item_errors.append('%s: route.mode must be "manual" or "generated"' % where)
+            else:
+                route_mode = mode
+
+        raw_paths = item.get("public_paths")
+        public_paths = None
+        if not isinstance(raw_paths, list) or not raw_paths:
+            item_errors.append('%s: "public_paths" must be a non-empty list of absolute paths' % where)
+        else:
+            cleaned = []
+            for path_index, path_value in enumerate(raw_paths):
+                path_where = "%s: public_paths[%d]" % (where, path_index)
+                if not isinstance(path_value, str) or not path_value:
+                    item_errors.append("%s: must be an absolute path string" % path_where)
+                    continue
+                if not valid_manifest_path(path_value, allow_root=True):
+                    item_errors.append("%s: invalid path %r (must be an absolute URL path)"
+                                       % (path_where, path_value))
+                    continue
+                if "//" in path_value:
+                    item_errors.append("%s: invalid path %r (empty path segment)"
+                                       % (path_where, path_value))
+                    continue
+                reserved = reserved_manifest_path(path_value)
+                if reserved:
+                    item_errors.append("%s: path %r is reserved by the gateway (%s)"
+                                       % (path_where, path_value, reserved))
+                    continue
+                if route_mode == "generated" and normalize_public_path(path_value) == "/":
+                    item_errors.append('%s: generated service cannot own root path "/" '
+                                       '(use manual mode and ROOT_CONF_FILE)' % where)
+                    continue
+                cleaned.append(path_value)
+            if cleaned:
+                public_paths = cleaned
 
         upstream = item.get("upstream")
         parsed_upstream = None
@@ -827,7 +898,7 @@ def load_services_manifest(cfg):
             "_index": index,
             "name": name,
             "title": title,
-            "path": path_value,
+            "public_paths": public_paths,
             "upstream": upstream.strip(),
             "scheme": parsed_upstream["scheme"],
             "port": parsed_upstream["port"],
@@ -835,9 +906,10 @@ def load_services_manifest(cfg):
             "websocket": websocket,
             "health": health,
             "auth": auth,
+            "route_mode": route_mode,
         })
 
-    seen_names, seen_paths, seen_ports = {}, {}, {}
+    seen_names, seen_paths = {}, {}
     for svc in services:
         index, name = svc["_index"], svc["name"]
         if name in seen_names:
@@ -847,23 +919,20 @@ def load_services_manifest(cfg):
         else:
             seen_names[name] = (index, name)
 
-        path_key = svc["path"].rstrip("/") or "/"
-        if path_key in seen_paths:
-            other_index, other_path, other_name = seen_paths[path_key]
-            errors.append('%s: duplicate path between service "%s" (services[%d], %r) and service "%s" (services[%d], %r)'
-                          % (source, other_name, other_index, other_path,
-                             name, index, svc["path"]))
-        else:
-            seen_paths[path_key] = (index, svc["path"], name)
-
-        port = svc["port"]
-        if port in seen_ports:
-            other_index, other_upstream, other_name = seen_ports[port]
-            errors.append('%s: duplicate upstream port %d between service "%s" (services[%d], %s) and service "%s" (services[%d], %s)'
-                          % (source, port, other_name, other_index, other_upstream,
-                             name, index, svc["upstream"]))
-        else:
-            seen_ports[port] = (index, svc["upstream"], name)
+        for path_value in svc["public_paths"]:
+            path_key = normalize_public_path(path_value)
+            if path_key in seen_paths:
+                other_index, other_name, other_path = seen_paths[path_key]
+                if other_index == index:
+                    errors.append('%s: duplicate public path %r within service "%s" (services[%d])'
+                                  % (source, path_value, name, index))
+                else:
+                    errors.append('%s: duplicate public path between service "%s" (services[%d], %r) '
+                                  'and service "%s" (services[%d], %r)'
+                                  % (source, other_name, other_index, other_path,
+                                     name, index, path_value))
+            else:
+                seen_paths[path_key] = (index, name, path_value)
 
     if errors:
         raise ConfigError("\n".join(dict.fromkeys(errors)))
@@ -874,29 +943,30 @@ def render_service_route(svc, public_scheme):
     lines = [
         "# Generated by wbstack from the service manifest; do not edit.",
         "# service: %s" % svc["name"],
-        "location %s {" % svc["path"],
     ]
-    if svc.get("auth"):
-        lines.append("    auth_request %s;" % svc["auth"]["hook"])
-    lines.extend([
-        "    proxy_pass %s;" % svc["proxy_url"],
-        "    proxy_http_version 1.1;",
-    ])
-    if svc.get("websocket"):
+    for path_value in svc["public_paths"]:
+        lines.append("location %s {" % path_value)
+        if svc.get("auth"):
+            lines.append("    auth_request %s;" % svc["auth"]["hook"])
         lines.extend([
-            "    proxy_set_header Upgrade $http_upgrade;",
-            "    proxy_set_header Connection $connection_upgrade;",
+            "    proxy_pass %s;" % svc["proxy_url"],
+            "    proxy_http_version 1.1;",
         ])
-    else:
-        lines.append('    proxy_set_header Connection "";')
-    lines.extend([
-        "    proxy_set_header Host $host;",
-        "    proxy_set_header X-Real-IP $remote_addr;",
-        "    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
-        "    proxy_set_header X-Forwarded-Proto %s;" % public_scheme,
-        "}",
-        "",
-    ])
+        if svc.get("websocket"):
+            lines.extend([
+                "    proxy_set_header Upgrade $http_upgrade;",
+                "    proxy_set_header Connection $connection_upgrade;",
+            ])
+        else:
+            lines.append('    proxy_set_header Connection "";')
+        lines.extend([
+            "    proxy_set_header Host $host;",
+            "    proxy_set_header X-Real-IP $remote_addr;",
+            "    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+            "    proxy_set_header X-Forwarded-Proto %s;" % public_scheme,
+            "}",
+        ])
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -918,15 +988,17 @@ def render_hook_location(hook):
 
 
 def service_entry(svc):
+    mode = svc["route_mode"]
     return {
         "name": svc["name"],
         "title": svc["title"],
-        "path": svc["path"],
+        "public_paths": list(svc["public_paths"]),
         "upstream": svc["upstream"],
         "websocket": svc["websocket"],
         "health": svc["health"],
         "auth": svc["auth"],
-        "route": "rendered-services.d/%s.conf" % svc["name"],
+        "route_mode": mode,
+        "generated_route": "rendered-services.d/%s.conf" % svc["name"] if mode == "generated" else None,
     }
 
 
@@ -1150,6 +1222,8 @@ def build_config(cfg):
 
     services_out, service_meta, service_snippets = {}, {}, []
     for svc in services:
+        if svc["route_mode"] != "generated":
+            continue
         text = render_service_route(svc, cfg["PUBLIC_SCHEME"])
         label = '%s (service "%s")' % (services_source, svc["name"])
         services_out["rendered-services.d/%s.conf" % svc["name"]] = text
@@ -1158,6 +1232,8 @@ def build_config(cfg):
 
     needed_hooks = []
     for svc in services:
+        if svc["route_mode"] != "generated":
+            continue
         hook = (svc.get("auth") or {}).get("hook")
         if hook and hook not in needed_hooks:
             needed_hooks.append(hook)
@@ -1251,7 +1327,7 @@ def render(cfg):
     for rel in sorted(built.files):
         write_text_if_changed(state / rel, built.files[rel])
     write_json_atomic(services_index_file(cfg), {
-        "schema": 1,
+        "schema": 2,
         "config_hash": built.digest,
         "source": built.services_source,
         "services": [service_entry(svc) for svc in built.services],
@@ -2306,7 +2382,7 @@ def workbench_services_payload(cfg):
     if not isinstance(data, dict):
         raise RuntimeError("services index %s must be a JSON object" % path)
     payload = dict(data)
-    payload["schema"] = payload.get("schema", 1)
+    payload["schema"] = payload.get("schema", 2)
     payload["config_hash"] = payload.get("config_hash")
     payload["source"] = payload.get("source")
     if not isinstance(payload.get("services"), list):

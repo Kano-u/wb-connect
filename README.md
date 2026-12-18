@@ -137,49 +137,66 @@ curl -sS "$BASE/__jobs/<id>/artifacts/dist/app.js"   # 下载产物（支持 Ran
 - `client/wbexec.py` 自动探测能力：新服务端使用 `cmd_gzip_base64`，旧服务端回退到 shell 包装的 `cmd`；
   可用 `WB_EXEC_PROTOCOL=legacy` 强制旧协议。
 
-## 服务清单（C1）
+## 服务清单（schema 2）
 
-除了手写 `ROUTES_DIR/*.conf`，可以用 JSON 服务清单声明 HTTP 服务。清单路径由 `SERVICES_FILE` 配置，
-默认 `$WB_STATE_DIR/services.json`（不存在时视为空清单）；修改后执行 `wbstack reload` 即可生效：
+除了手写 `ROUTES_DIR/*.conf`，可以用 JSON 服务清单登记 HTTP 服务。清单路径由 `SERVICES_FILE` 配置，
+默认 `$WB_STATE_DIR/services.json`（不存在时视为空清单）；修改后执行 `wbstack reload` 即可生效。
+清单使用 schema 2，旧版 schema 1（单 `path`）不再支持；使用方仓库应先升级 `wb-connect` 再启用 schema 2 清单：
 
 ```json
 {
+  "schema": 2,
   "services": [
     {
       "name": "jupyter",
       "title": "Jupyter Lab",
-      "path": "/jupyter/",
+      "public_paths": ["/jupyter/"],
       "upstream": "127.0.0.1:8888",
       "websocket": true,
       "health": {"type": "http", "url": "http://127.0.0.1:8888/api/status"},
-      "auth": {"hook": "/_internal/jupyter-auth"}
+      "auth": {"hook": "/_internal/jupyter-auth"},
+      "route": {"mode": "generated"}
+    },
+    {
+      "name": "weress",
+      "title": "WeRSS",
+      "public_paths": ["/"],
+      "upstream": "127.0.0.1:8001",
+      "route": {"mode": "manual"}
     }
   ]
 }
 ```
 
-- 必填字段：`name`（字母或数字开头，可含 `._-`）、`path`（绝对路径且不为 `/`）、`upstream`
-  （`host:port`，可带 `http://`/`https://` 前缀，端口必填）。可选：`title`（默认 `name`）、
-  `websocket`（布尔，默认 `false`）、`health`、`auth`。
-- `health` 目前支持 `{"type": "http", "url": "http://.../..."}`；C5 会扩展其他检查类型。
-- `auth.hook`（可选）生成 `auth_request <hook>;`；如果该路径已在 `EDGE_HOOKS_FILE` 声明且没有手写
-  同名 location，还会自动生成对应的 edge-helper 内部 location（已有手写 location 时不重复生成）。
-- 渲染生成 `$WB_STATE_DIR/rendered-services.d/<name>.conf`（nginx 路由片段，含 `proxy_pass`、`Host`/
-  `X-Forwarded-*` 头，`websocket: true` 时透传 `Upgrade`/`Connection`）以及
-  `$WB_STATE_DIR/services-index.json`（工作台入口列表：`name/title/path/upstream/websocket/health/auth/route`
-  与配置哈希，供后续工作台使用）。
-- 手写 `routes.d/*.conf` 继续保留并同时渲染；重复 location 在渲染前报错。
-- 渲染前校验清单：JSON/字段错误、重复 `name`、重复路径（忽略末尾 `/` 差异）、重复上游端口都会报错，
-  错误信息包含清单来源、`services[i]` 和相关服务名；校验失败不会改动已渲染配置或运行中的 nginx。
-- 配置哈希覆盖生成的 `rendered-services.d/*.conf`，修改清单即产生新的 `X-WB-Config` 版本；`nginx -t`
-  报错会映射回清单中的服务来源。
+- 顶层必填 `schema: 2` 与 `services` 列表。每个服务必填 `name`（字母或数字开头，可含 `._-`）、
+  `public_paths`（非空绝对路径数组）、`upstream`（`host:port`，可带 `http://`/`https://` 前缀）与
+  `route`（`{"mode": "generated" | "manual"}`）。可选：`title`（默认 `name`）、`websocket`（默认 `false`）、
+  `health`、`auth`。
+- `route.mode = "generated"`：为 `public_paths` 中每个路径生成 `location <path>` 前缀代理，写入
+  `$WB_STATE_DIR/rendered-services.d/<name>.conf`（含 `proxy_pass`、`Host`/`X-Forwarded-*`，`websocket: true`
+  时透传 `Upgrade`/`Connection`）。`auth.hook` 生成 `auth_request`；若该钩子在 `EDGE_HOOKS_FILE` 中声明且
+  没有手写同名 location，会自动生成 `rendered-services.d/_hooks.conf` 中的内部 location。生成型不支持根路径 `/`。
+- `route.mode = "manual"`：只登记到 `$WB_STATE_DIR/services-index.json` 和工作台，适用于由手写
+  `ROUTES_DIR/*.conf` 或 `ROOT_CONF_FILE` 提供路由的服务；不生成任何 nginx 文件、不生成 hook location，
+  可以登记 `/`。`auth` 仅作为展示元数据，不参与渲染。
+- `health` 目前支持 `{"type": "http", "url": "http://.../..."}`，仅作为元数据记录；真实探测留待后续阶段。
+- 渲染前校验：JSON/字段/类型、`schema`、重复 `name`、重复 `public_paths`（忽略末尾 `/`，含单个服务内部重复）、
+  非法 `route.mode`、生成型根路径、网关保留路径（`/healthz`、`/sw.js`、`/workbench`、`/_internal`、
+  `/__*` 及控制面别名）以及手写路由/模板的重复 location。多个服务共享同一上游端口是允许的。
+  错误信息包含清单来源、`services[i]` 与相关服务名；校验失败不会改动已渲染配置或运行中的 nginx。
+- `services-index.json` 使用 schema 2，条目字段为
+  `name/title/public_paths/upstream/websocket/health/auth/route_mode/generated_route`
+  （`manual` 的 `generated_route` 为 `null`，`generated` 为 `rendered-services.d/<name>.conf`）。
+- 配置哈希覆盖 nginx 实际加载的文件（含生成的 `rendered-services.d/*.conf`）；仅修改 `manual` 条目不会改变
+  nginx 版本，但 `render`/`reload` 会更新 `services-index.json`。`nginx -t` 报错会映射回清单中的服务来源。
 
 ## 浏览器工作台（C2）
 
 通过分享链接打开 `https://<SANDBOX_HOST>/workbench/` 即可使用轻量工作台（纯静态 HTML/CSS/JS，
 由 nginx 直接提供 `edge/workbench/`，不需要本地开发服务器或外部 CDN）：
 
-- **服务入口**：读取服务清单渲染出的 `services-index.json`，显示标题、路径、上游、WebSocket/鉴权/健康检查配置。
+- **服务入口**：读取服务清单渲染出的 `services-index.json`，显示标题、公开路径列表、上游、路由模式
+  （手写路由/清单生成）、WebSocket/鉴权/已登记的健康检查地址。
 - **当前状态与配置版本**：显示 nginx、wbexec、edge-helper、workbench-api 的运行/健康状态、PID，以及
   sources/disk/effective 配置版本、`PENDING` 状态、日志总量、磁盘与系统信息。
 - **异步任务与日志**：创建/列出/取消 `/__jobs` 任务；查看完整日志，或用 SSE 实时跟随（断线后按

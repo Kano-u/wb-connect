@@ -68,33 +68,53 @@ nginx 基础模板提供三个 upstream：
 
 ### 3.2 服务清单：`SERVICES_FILE`
 
-`SERVICES_FILE`（默认 `$WB_STATE_DIR/services.json`，不存在视为空清单）是 JSON 格式的服务目录：
+`SERVICES_FILE`（默认 `$WB_STATE_DIR/services.json`，不存在视为空清单）是 JSON 格式的服务目录。
+当前为 schema 2（不兼容旧版单 `path` 的 schema 1）：
 
 ```json
 {
+  "schema": 2,
   "services": [
     {
       "name": "jupyter",
       "title": "Jupyter Lab",
-      "path": "/jupyter/",
+      "public_paths": ["/jupyter/"],
       "upstream": "127.0.0.1:8888",
       "websocket": true,
       "health": {"type": "http", "url": "http://127.0.0.1:8888/api/status"},
-      "auth": {"hook": "/_internal/jupyter-auth"}
+      "auth": {"hook": "/_internal/jupyter-auth"},
+      "route": {"mode": "generated"}
+    },
+    {
+      "name": "weress",
+      "title": "WeRSS",
+      "public_paths": ["/"],
+      "upstream": "127.0.0.1:8001",
+      "route": {"mode": "manual"}
     }
   ]
 }
 ```
 
-- 必填 `name`、`path`、`upstream`；`title` 默认 `name`，`websocket` 默认 `false`，`health`/`auth` 可选。
-- `wbstack render` 为每个服务生成 `rendered-services.d/<name>.conf`（前缀 `location <path>`、`proxy_pass`、
-  `Host`/`X-Forwarded-*`；`websocket` 为真时透传 `Upgrade`/`Connection`），并写入
-  `$WB_STATE_DIR/services-index.json` 作为工作台入口列表。
-- `auth.hook` 生成 `auth_request`；若该钩子在 `EDGE_HOOKS_FILE` 中声明且没有手写同名 location，
-  渲染器会自动生成 `rendered-services.d/_hooks.conf` 中的 edge-helper 内部 location。
-- 手写 `ROUTES_DIR/*.conf` 与生成路由同时存在并一起参与重复 location 检查；生成的片段也计入配置哈希。
-- 渲染前校验：JSON 与字段类型、重复 `name`、重复路径（忽略末尾 `/`）、重复上游端口；错误信息包含
-  清单路径、`services[i]` 与相关服务名。校验/`nginx -t` 失败不影响运行中的 nginx。
+- 必填顶层 `schema: 2` 与 `services` 列表；服务必填 `name`、`public_paths`（非空绝对路径数组）、`upstream`、
+  `route.mode`；`title` 默认 `name`，`websocket` 默认 `false`，`health`/`auth` 可选。
+- `route.mode = "generated"`：`wbstack render` 为每个 `public_paths` 生成一个前缀 `location` 写入
+  `rendered-services.d/<name>.conf`（`proxy_pass`、`Host`/`X-Forwarded-*`，`websocket` 为真时透传
+  `Upgrade`/`Connection`）；`auth.hook` 生成 `auth_request`，若该钩子在 `EDGE_HOOKS_FILE` 中声明且没有手写
+  同名 location，渲染器自动生成 `rendered-services.d/_hooks.conf` 中的内部 location。生成型禁止根路径 `/`。
+- `route.mode = "manual"`：只写入 `$WB_STATE_DIR/services-index.json` 供工作台展示，不生成 nginx 文件、
+  不生成 hook location；服务路由继续由 `ROUTES_DIR/*.conf` 或 `ROOT_CONF_FILE` 提供，可以登记 `/`。
+  `auth` 仅是展示元数据，不参与渲染。
+- `$WB_STATE_DIR/services-index.json`（schema 2）条目字段：
+  `name/title/public_paths/upstream/websocket/health/auth/route_mode/generated_route`；
+  `manual` 条目的 `generated_route` 为 `null`，`generated` 为 `rendered-services.d/<name>.conf`。
+- 手写 `ROUTES_DIR/*.conf` 与生成路由同时存在并一起参与重复 location 检查；生成的片段计入配置哈希，
+  仅修改 `manual` 条目只更新索引，不改变 nginx 版本。
+- `health` 目前只保存 `{"type": "http", "url": "..."}` 元数据，不做实际探测。
+- 渲染前校验：JSON、`schema`、字段类型、重复 `name`、重复 `public_paths`（忽略末尾 `/`，含单服务内部重复）、
+  非法 `route.mode`、生成型根路径、网关保留路径（`/healthz`、`/sw.js`、`/workbench`、`/_internal`、`/__*`
+  与控制面别名）；多个服务允许共享同一上游端口。错误信息包含清单路径、`services[i]` 与相关服务名。
+  校验/`nginx -t` 失败不影响运行中的 nginx。
 
 ### 3.3 edge-helper 钩子：`EDGE_HOOKS_FILE`
 
@@ -199,8 +219,8 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 - 重复 `location`：跨文件、或与基础模板/root conf 的控制面 location（`/healthz`、`/sw.js`、`/__exec`、root `/` 等）冲突。
 - 在 server 上下文中误用的 http/main/events 专用指令（如 `upstream`、`map`、`server`、`worker_processes`）。
 - 花括号不配对、hooks 文件不是合法 JSON。
-- `SERVICES_FILE` 清单错误（JSON/字段/schema、重复名称、重复路径、重复端口、与手写路由或模板的重复
-  location）；错误带清单来源、`services[i]` 与服务名。
+- `SERVICES_FILE` 清单错误（JSON/字段/schema 2、重复名称、重复 `public_paths`、生成型根路径、保留路径、
+  与手写路由或模板的重复 location）；错误带清单来源、`services[i]` 与服务名。
 - 警告（非致命）：非 `*.conf` 文件被忽略；`auth_request` 目标没有对应 location 或未在 hooks 文件声明。
 
 最终仍以 `nginx -t` 为准；手写 `routes.d/*.conf` 继续可用。

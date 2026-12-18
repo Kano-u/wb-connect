@@ -246,9 +246,10 @@
       const card = document.createElement("article");
       card.className = "service-card";
 
+      const paths = Array.isArray(svc.public_paths) ? svc.public_paths : [];
       const link = document.createElement("a");
       link.className = "service-link";
-      link.href = svc.path;
+      link.href = paths[0] || "#";
       link.target = "_blank";
       link.rel = "noopener";
       link.textContent = svc.title || svc.name;
@@ -256,15 +257,19 @@
 
       const meta = document.createElement("div");
       meta.className = "service-meta";
-      meta.textContent = `${svc.name} · ${svc.path} → ${svc.upstream}`;
+      meta.textContent = `${svc.name} · ${paths.join(", ") || "-"} → ${svc.upstream}`;
       card.appendChild(meta);
 
       const badges = document.createElement("div");
       badges.className = "badges";
+      badges.appendChild(badge(
+        svc.route_mode === "manual" ? "手写路由" : "清单生成",
+        svc.route_mode === "manual" ? "" : "accent",
+      ));
       if (svc.websocket) badges.appendChild(badge("WebSocket", "accent"));
       if (svc.auth && svc.auth.hook) badges.appendChild(badge(`鉴权 ${svc.auth.hook}`, ""));
-      if (svc.health) badges.appendChild(badge(`${svc.health.type} 健康检查已配置`, "ok"));
-      else badges.appendChild(badge("未配置健康检查", ""));
+      if (svc.health) badges.appendChild(badge("已登记健康检查地址", "ok"));
+      else badges.appendChild(badge("未登记健康检查", ""));
       card.appendChild(badges);
       list.appendChild(card);
     }
