@@ -4,14 +4,16 @@
 // share-link gateway:
 //
 //	GET  /              service info
-//	GET  /healthz       health and limits
-//	POST /__exec        {"cmd": "...", "cwd": "...", "timeout": 120, "env": {...}}
+//	GET  /healthz       health, limits and protocol capabilities
+//	GET  /__capabilities protocol version and capabilities
+//	POST /__exec        {"cmd"|"cmd_gzip_base64", "cwd": "...", "timeout": 120, "env": {...}}
 //	POST /__upload?path=<remote>
 //	GET  /__download?path=<remote>
-//	POST /__jobs        immutable async job API (create/list/detail/logs/cancel)
+//	POST /__pack        {"path": "...", "format": "tar.gz|tar|tar.zst", "output": "..."}
+//	POST /__jobs        immutable async job API (create/list/detail/logs/cancel/artifacts)
 //
-// Aliases without the "__" prefix (/exec, /upload, /download, /jobs) are
-// supported as well. All behaviour is controlled by WB_* environment variables; see
+// Aliases without the "__" prefix (/exec, /upload, /download, /pack, /jobs)
+// are supported as well. All behaviour is controlled by WB_* environment variables; see
 // internal/wbexec/config.go.
 //
 // When WB_LOG_FILE is set, logs are appended to that file instead of stderr

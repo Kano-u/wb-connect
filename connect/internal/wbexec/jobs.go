@@ -25,19 +25,21 @@ const (
 )
 
 type jobMeta struct {
-	ID         string  `json:"id"`
-	Command    string  `json:"cmd"`
-	Cwd        string  `json:"cwd"`
-	Timeout    float64 `json:"timeout_s"`
-	Status     string  `json:"status"`
-	ExitCode   *int    `json:"exit_code"`
-	TimedOut   bool    `json:"timed_out"`
-	CreatedAt  string  `json:"created_at"`
-	StartedAt  string  `json:"started_at,omitempty"`
-	FinishedAt string  `json:"finished_at,omitempty"`
-	DurationMs int64   `json:"duration_ms"`
-	OutputPath string  `json:"output_path"`
-	Error      string  `json:"error,omitempty"`
+	ID             string        `json:"id"`
+	Command        string        `json:"cmd"`
+	Cwd            string        `json:"cwd"`
+	Timeout        float64       `json:"timeout_s"`
+	Status         string        `json:"status"`
+	ExitCode       *int          `json:"exit_code"`
+	TimedOut       bool          `json:"timed_out"`
+	CreatedAt      string        `json:"created_at"`
+	StartedAt      string        `json:"started_at,omitempty"`
+	FinishedAt     string        `json:"finished_at,omitempty"`
+	DurationMs     int64         `json:"duration_ms"`
+	OutputPath     string        `json:"output_path"`
+	Error          string        `json:"error,omitempty"`
+	Artifacts      []jobArtifact `json:"artifacts,omitempty"`
+	ArtifactErrors []string      `json:"artifact_errors,omitempty"`
 }
 
 func (m jobMeta) terminal() bool {
@@ -50,11 +52,12 @@ func (m jobMeta) terminal() bool {
 }
 
 type jobState struct {
-	meta    jobMeta
-	env     map[string]string
-	timeout time.Duration
-	dir     string
-	logPath string
+	meta          jobMeta
+	env           map[string]string
+	timeout       time.Duration
+	dir           string
+	logPath       string
+	artifactSpecs []resolvedArtifactSpec
 
 	cancelCh   chan struct{}
 	cancelOnce sync.Once
@@ -200,6 +203,7 @@ func newJobManager(cfg Config, logger *slog.Logger) (*jobManager, error) {
 		}
 	}
 	m.pruneLocked()
+	m.pruneArtifactsLocked()
 	return m, nil
 }
 
@@ -221,7 +225,7 @@ func (m *jobManager) saveLocked(j *jobState) error {
 	return nil
 }
 
-func (m *jobManager) create(command, cwd string, timeout time.Duration, env map[string]string) (jobMeta, error) {
+func (m *jobManager) create(command, cwd string, timeout time.Duration, env map[string]string, artifactSpecs []resolvedArtifactSpec) (jobMeta, error) {
 	var id string
 	var dir string
 	for attempt := 0; attempt < 5; attempt++ {
@@ -259,13 +263,14 @@ func (m *jobManager) create(command, cwd string, timeout time.Duration, env map[
 		OutputPath: logPath,
 	}
 	j := &jobState{
-		meta:     meta,
-		env:      env,
-		timeout:  timeout,
-		dir:      dir,
-		logPath:  logPath,
-		cancelCh: make(chan struct{}),
-		done:     make(chan struct{}),
+		meta:          meta,
+		env:           env,
+		timeout:       timeout,
+		dir:           dir,
+		logPath:       logPath,
+		artifactSpecs: artifactSpecs,
+		cancelCh:      make(chan struct{}),
+		done:          make(chan struct{}),
 	}
 
 	m.mu.Lock()
@@ -361,7 +366,7 @@ func (m *jobManager) runJob(j *jobState) {
 
 	logFile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		m.finishJob(j, jobStatusFailed, intPtr(1), false, fmt.Sprintf("cannot open job log: %v", err), started)
+		m.finishJob(j, jobStatusFailed, intPtr(1), false, fmt.Sprintf("cannot open job log: %v", err), started, nil, nil)
 		return
 	}
 	cmd := shellCommand(m.cfg.Shell, command, cwd, env)
@@ -370,7 +375,7 @@ func (m *jobManager) runJob(j *jobState) {
 	cmd.Stderr = logWriter
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
-		m.finishJob(j, jobStatusFailed, intPtr(1), false, fmt.Sprintf("failed to start shell: %v", err), started)
+		m.finishJob(j, jobStatusFailed, intPtr(1), false, fmt.Sprintf("failed to start shell: %v", err), started, nil, nil)
 		return
 	}
 	outcome := waitCommand(cmd, timeout, j.cancelCh)
@@ -389,16 +394,23 @@ func (m *jobManager) runJob(j *jobState) {
 	if outcome.WaitErr != nil && cmd.ProcessState == nil {
 		errMsg = outcome.WaitErr.Error()
 	}
-	m.finishJob(j, status, intPtr(outcome.ExitCode), outcome.TimedOut, errMsg, started)
+	var artifacts []jobArtifact
+	var artifactErrors []string
+	if status == jobStatusSucceeded {
+		artifacts, artifactErrors = collectJobArtifacts(j.artifactSpecs, j.dir)
+	}
+	m.finishJob(j, status, intPtr(outcome.ExitCode), outcome.TimedOut, errMsg, started, artifacts, artifactErrors)
 }
 
-func (m *jobManager) finishJob(j *jobState, status string, exitCode *int, timedOut bool, errMsg string, started time.Time) {
+func (m *jobManager) finishJob(j *jobState, status string, exitCode *int, timedOut bool, errMsg string, started time.Time, artifacts []jobArtifact, artifactErrors []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j.meta.Status = status
 	j.meta.ExitCode = exitCode
 	j.meta.TimedOut = timedOut
 	j.meta.Error = errMsg
+	j.meta.Artifacts = artifacts
+	j.meta.ArtifactErrors = artifactErrors
 	j.meta.FinishedAt = jobNow()
 	j.meta.DurationMs = time.Since(started).Milliseconds()
 	if err := m.saveLocked(j); err != nil {
@@ -409,6 +421,7 @@ func (m *jobManager) finishJob(j *jobState, status string, exitCode *int, timedO
 	}
 	j.closeDone()
 	m.pruneLocked()
+	m.pruneArtifactsLocked()
 	m.dispatchLocked()
 }
 
@@ -480,6 +493,38 @@ func (m *jobManager) pruneLocked() {
 		delete(m.jobs, j.meta.ID)
 		if err := os.RemoveAll(j.dir); err != nil {
 			m.log.Warn("cannot remove expired job directory", "id", j.meta.ID, "err", err)
+		}
+	}
+}
+
+func (m *jobManager) pruneArtifactsLocked() {
+	limit := m.cfg.ArtifactRetention
+	if limit <= 0 {
+		return
+	}
+	withArtifacts := make([]*jobState, 0, len(m.jobs))
+	for _, j := range m.jobs {
+		if j.meta.terminal() && len(j.meta.Artifacts) > 0 {
+			withArtifacts = append(withArtifacts, j)
+		}
+	}
+	if len(withArtifacts) <= limit {
+		return
+	}
+	sort.Slice(withArtifacts, func(i, j int) bool {
+		ci, cj := withArtifacts[i].meta.CreatedAt, withArtifacts[j].meta.CreatedAt
+		if ci != cj {
+			return jobTimeBefore(cj, ci)
+		}
+		return withArtifacts[i].meta.ID > withArtifacts[j].meta.ID
+	})
+	for _, j := range withArtifacts[limit:] {
+		if err := os.RemoveAll(filepath.Join(j.dir, "artifacts")); err != nil {
+			m.log.Warn("cannot remove expired job artifacts", "id", j.meta.ID, "err", err)
+		}
+		j.meta.Artifacts = nil
+		if err := m.saveLocked(j); err != nil {
+			m.log.Warn("cannot persist pruned job artifacts", "id", j.meta.ID, "err", err)
 		}
 	}
 }

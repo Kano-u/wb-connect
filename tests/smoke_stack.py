@@ -11,6 +11,7 @@ duplicate-route rejection, log rotation with SIGUSR1 reopen, and diagnostics.
 """
 
 import base64
+import gzip
 import hashlib
 import http.client
 import json
@@ -18,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -256,6 +258,198 @@ def phase_b1_jobs(tmp, request):
     expect(status == 400, "job without cmd should be 400: %s %s" % (status, data))
     status, _, data = request("/__jobs/job-missing")
     expect(status == 404, "missing job should be 404: %s %s" % (status, data))
+
+
+def wait_job_status(request, job_id, wanted, timeout=8.0):
+    wanted = {wanted} if isinstance(wanted, str) else set(wanted)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, _, data = request("/__jobs/" + job_id)
+        if status == 200:
+            detail = json.loads(data)
+            if detail.get("status") in wanted:
+                return detail
+        time.sleep(0.05)
+    raise AssertionError("job %s did not reach %s" % (job_id, sorted(wanted)))
+
+
+def create_job_request(request, payload):
+    status, _, data = request(
+        "/__jobs", "POST", {"Content-Type": "application/json"},
+        json.dumps(payload).encode(),
+    )
+    expect(status == 200, "create job failed: %s %s" % (status, data))
+    return json.loads(data)["id"]
+
+
+def phase_b3_transfer(tmp, request):
+    """B3: streaming upload checksum and Range download through nginx."""
+    payload = bytes((i % 251) for i in range(300 * 1024))
+    digest = hashlib.sha256(payload).hexdigest()
+    target = tmp / "b3-payload.bin"
+    status, _, data = request(
+        "/__upload?path=%s" % target, "POST",
+        {"Content-Type": "application/octet-stream", "X-Upload-SHA256": digest},
+        payload,
+    )
+    expect(status == 200, "B3 upload failed: %s %s" % (status, data))
+    uploaded = json.loads(data)
+    expect(uploaded["size"] == len(payload) and uploaded["sha256"] == digest,
+           "upload checksum response wrong: %s" % uploaded)
+
+    status, headers, data = request(
+        "/__download?path=%s" % target, headers={"Range": "bytes=1000-1999"})
+    expect(status == 206, "range download should be 206: %s" % status)
+    expect(data == payload[1000:2000], "range download content mismatch")
+    expect(header_value(headers, "Content-Range") == "bytes 1000-1999/%d" % len(payload),
+           "Content-Range wrong: %s" % headers)
+
+    status, headers, data = request(
+        "/__download?path=%s" % target, headers={"Range": "bytes=300000-"})
+    expect(status == 206 and data == payload[300000:] and
+           header_value(headers, "Content-Range") == "bytes 300000-%d/%d" % (len(payload) - 1, len(payload)),
+           "open-ended range wrong: %s %r" % (status, data[:20]))
+
+    status, _, data = request(
+        "/__download?path=%s" % target, headers={"Range": "bytes=999999-"})
+    expect(status == 416, "invalid range should be 416: %s %s" % (status, data))
+
+    bad_target = tmp / "b3-bad.bin"
+    status, _, data = request(
+        "/__upload?path=%s" % bad_target, "POST",
+        {"Content-Type": "application/octet-stream", "X-Upload-SHA256": "0" * 64},
+        b"checksum-wrong",
+    )
+    expect(status == 400 and "checksum mismatch" in data.decode(), "bad checksum should be 400: %s %s" % (status, data))
+    expect(not bad_target.exists(), "checksum failure must not create target")
+    leftovers = [p.name for p in tmp.iterdir() if p.name.startswith(".wbupload.")]
+    expect(not leftovers, "temporary upload files left behind: %s" % leftovers)
+
+
+def phase_b4_pack_artifacts(tmp, request):
+    """B4: directory packing and job artifacts through nginx."""
+    src = tmp / "pack-src"
+    (src / "sub").mkdir(parents=True, exist_ok=True)
+    (src / "a.txt").write_text("alpha", encoding="utf-8")
+    (src / "sub" / "b.txt").write_text("beta", encoding="utf-8")
+    output = tmp / "pack-out" / "pack.tar.gz"
+    status, _, data = request(
+        "/__pack", "POST", {"Content-Type": "application/json"},
+        json.dumps({"path": str(src), "output": str(output)}).encode(),
+    )
+    expect(status == 200, "pack failed: %s %s" % (status, data))
+    packed = json.loads(data)
+    expect(output.exists() and packed["format"] == "tar.gz" and packed["size"] == output.stat().st_size,
+           "pack result wrong: %s" % packed)
+    expect(packed["sha256"] == hashlib.sha256(output.read_bytes()).hexdigest(),
+           "pack checksum mismatch: %s" % packed)
+    with tarfile.open(output, "r:gz") as tf:
+        names = {member.name: tf.extractfile(member).read() for member in tf.getmembers() if member.isfile()}
+    expect(names.get("pack-src/a.txt") == b"alpha" and names.get("pack-src/sub/b.txt") == b"beta",
+           "packed archive contents wrong: %s" % names)
+    status, _, data = request("/__download?path=%s" % output)
+    expect(status == 200 and data == output.read_bytes(), "packed archive download failed")
+    status, _, data = request(
+        "/__pack", "POST", {"Content-Type": "application/json"},
+        json.dumps({"path": str(src), "output": str(src / "inside.tar.gz")}).encode(),
+    )
+    expect(status == 400, "pack into source dir should be 400: %s %s" % (status, data))
+
+    job_id = create_job_request(request, {
+        "cmd": "mkdir -p artifact-dir && printf artifact-a > artifact-dir/a.txt "
+               "&& printf artifact-b > artifact-dir/b.txt && printf artifact-log",
+        "artifacts": ["artifact-dir"],
+    })
+    detail = wait_job_status(request, job_id, {"succeeded", "failed", "timed_out", "cancelled"})
+    expect(detail["status"] == "succeeded", "artifact job failed: %s" % detail)
+    arts = {item["name"]: item for item in detail["artifacts"]}
+    expect(set(arts) == {"artifact-dir/a.txt", "artifact-dir/b.txt"},
+           "unexpected artifacts: %s" % detail["artifacts"])
+    expect(arts["artifact-dir/a.txt"]["size"] == len(b"artifact-a") and
+           arts["artifact-dir/a.txt"]["sha256"] == hashlib.sha256(b"artifact-a").hexdigest(),
+           "artifact metadata wrong: %s" % arts["artifact-dir/a.txt"])
+    status, _, data = request("/__jobs/%s/artifacts" % job_id)
+    listed = json.loads(data)
+    expect(status == 200 and len(listed["artifacts"]) == 2, "artifact list wrong: %s %s" % (status, data))
+    status, headers, data = request("/__jobs/%s/artifacts/artifact-dir/a.txt" % job_id)
+    expect(status == 200 and data == b"artifact-a", "artifact download failed: %s %r" % (status, data))
+    status, headers, data = request(
+        "/__jobs/%s/artifacts/artifact-dir/a.txt" % job_id,
+        headers={"Range": "bytes=0-7"},
+    )
+    expect(status == 206 and data == b"artifact", "artifact range failed: %s %r" % (status, data[:20]))
+    status, _, data = request("/__jobs/%s/logs" % job_id)
+    expect(status == 200 and data == b"artifact-log", "job logs changed by artifacts: %r" % data)
+
+    failed_id = create_job_request(request, {
+        "cmd": "tar -czf out.tar.gz missing-dir",
+        "artifacts": ["out.tar.gz"],
+    })
+    failed = wait_job_status(request, failed_id, {"succeeded", "failed", "timed_out", "cancelled"})
+    expect(failed["status"] == "failed" and failed["exit_code"] != 0,
+           "failing pack job should be failed: %s" % failed)
+    expect(not failed["artifacts"], "failed job must not collect partial artifacts: %s" % failed)
+    missing_id = create_job_request(request, {
+        "cmd": "printf ok",
+        "artifacts": ["missing-artifact.bin"],
+    })
+    missing = wait_job_status(request, missing_id, {"succeeded", "failed", "timed_out", "cancelled"})
+    expect(missing["status"] == "succeeded" and not missing["artifacts"] and missing.get("artifact_errors"),
+           "missing declared artifact should be reported: %s" % missing)
+    status, _, data = request(
+        "/__jobs", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd": "true", "artifacts": [{"path": "x", "name": "bad/name"}]}).encode(),
+    )
+    expect(status == 400, "invalid artifact name should be 400: %s %s" % (status, data))
+
+
+def phase_b5_protocol(env, request):
+    """B5: cmd_gzip_base64 protocol, capability probe and legacy compatibility."""
+    status, _, data = request("/__capabilities")
+    caps = json.loads(data)
+    expect(status == 200 and caps["protocol_version"] >= 2 and
+           "cmd_gzip_base64" in caps["capabilities"],
+           "capabilities wrong: %s %s" % (status, data))
+    status, _, data = request("/healthz")
+    health = json.loads(data)
+    expect(health.get("protocol_version") == 2 and "cmd_gzip_base64" in health.get("capabilities", []),
+           "healthz missing protocol capabilities: %s" % data)
+
+    command = "printf '你好-B5-%s' ok"
+    encoded = base64.b64encode(gzip.compress(command.encode("utf-8"))).decode("ascii")
+    status, _, data = request(
+        "/__exec", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd_gzip_base64": encoded}).encode(),
+    )
+    expect(status == 200 and json.loads(data)["stdout"] == "你好-B5-ok",
+           "compressed exec failed: %s %s" % (status, data))
+    status, _, data = request(
+        "/__exec", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd": "printf legacy-ok"}).encode(),
+    )
+    expect(status == 200 and json.loads(data)["stdout"] == "legacy-ok",
+           "legacy cmd exec failed: %s %s" % (status, data))
+    status, _, data = request(
+        "/__exec", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd_gzip_base64": "not-valid-base64!!"}).encode(),
+    )
+    expect(status == 400 and b"cmd_gzip_base64" in data,
+           "bad compressed field should be 400 with clear error: %s %s" % (status, data))
+    status, _, data = request(
+        "/__exec", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd_gzip_base64": base64.b64encode(b"not-gzip").decode("ascii")}).encode(),
+    )
+    expect(status == 400, "non-gzip payload should be 400: %s %s" % (status, data))
+
+    result = subprocess.run(
+        [sys.executable, str(REPO / "client" / "wbexec.py"),
+         "--url", "http://127.0.0.1:%d" % PUBLIC_PORT, "--", command],
+        env=env, text=True, encoding="utf-8",
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+    )
+    expect(result.returncode == 0 and result.stdout == "你好-B5-ok",
+           "client compressed exec failed: rc=%s out=%r err=%r" %
+           (result.returncode, result.stdout, result.stderr))
 
 
 def phase_a_checks(tmp, routes, stack, request):
@@ -614,6 +808,9 @@ location /api/ {
 
         phase_b1_jobs(tmp, request)
         phase_b2_jobs(request, http.client.HTTPConnection)
+        phase_b3_transfer(tmp, request)
+        phase_b4_pack_artifacts(tmp, request)
+        phase_b5_protocol(env, request)
         phase_a_checks(tmp, routes, stack, request)
 
         print("SMOKE OK")

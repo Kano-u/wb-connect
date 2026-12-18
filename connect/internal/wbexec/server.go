@@ -2,7 +2,9 @@ package wbexec
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,6 +59,9 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 	if cfg.JobRetention <= 0 {
 		cfg.JobRetention = 100
 	}
+	if cfg.ArtifactRetention <= 0 {
+		cfg.ArtifactRetention = 20
+	}
 	if cfg.JobsDir == "" {
 		if stateDir := strings.TrimSpace(os.Getenv("WB_STATE_DIR")); stateDir != "" {
 			cfg.JobsDir = filepath.Join(stateDir, "jobs")
@@ -69,6 +74,14 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 		return nil, fmt.Errorf("invalid jobs directory: %w", err)
 	}
 	cfg.JobsDir = absJobsDir
+	if cfg.PacksDir == "" {
+		cfg.PacksDir = filepath.Join(filepath.Dir(cfg.JobsDir), "packs")
+	}
+	absPacksDir, err := filepath.Abs(cfg.PacksDir)
+	if err != nil {
+		return nil, fmt.Errorf("invalid packs directory: %w", err)
+	}
+	cfg.PacksDir = absPacksDir
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -158,29 +171,44 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		switch path {
 		case "/":
 			s.sendJSON(w, r, http.StatusOK, map[string]any{
-				"ok":       true,
-				"service":  Service,
-				"version":  Version,
-				"message":  `POST /__exec with JSON {"cmd": "..."} to run a command.`,
-				"exec":     "/__exec",
-				"upload":   "/__upload?path=<remote>",
-				"download": "/__download?path=<remote>",
-				"jobs":     "/__jobs",
-				"health":   "/healthz",
-			})
-		case "/healthz":
-			s.sendJSON(w, r, http.StatusOK, map[string]any{
 				"ok":                true,
 				"service":           Service,
 				"version":           Version,
-				"uptime_s":          int(time.Since(s.start).Seconds()),
-				"default_cwd":       s.cfg.Workdir,
-				"max_timeout_s":     s.cfg.MaxTimeout.Seconds(),
-				"max_output_bytes":  s.cfg.MaxOutput,
-				"max_upload_bytes":  s.cfg.MaxUpload,
-				"max_jobs":          s.cfg.MaxJobs,
-				"job_retention":     s.cfg.JobRetention,
-				"job_max_timeout_s": s.cfg.JobMaxTimeout.Seconds(),
+				"message":           `POST /__exec with JSON {"cmd": "..."} to run a command.`,
+				"exec":              "/__exec",
+				"upload":            "/__upload?path=<remote>",
+				"download":          "/__download?path=<remote>",
+				"jobs":              "/__jobs",
+				"pack":              "/__pack",
+				"capabilities":      "/__capabilities",
+				"health":            "/healthz",
+				"protocol_version":  ProtocolVersion,
+				"capabilities_list": capabilities(),
+			})
+		case "/__capabilities", "/capabilities":
+			s.sendJSON(w, r, http.StatusOK, map[string]any{
+				"ok":               true,
+				"service":          Service,
+				"version":          Version,
+				"protocol_version": ProtocolVersion,
+				"capabilities":     capabilities(),
+			})
+		case "/healthz":
+			s.sendJSON(w, r, http.StatusOK, map[string]any{
+				"ok":                 true,
+				"service":            Service,
+				"version":            Version,
+				"uptime_s":           int(time.Since(s.start).Seconds()),
+				"default_cwd":        s.cfg.Workdir,
+				"max_timeout_s":      s.cfg.MaxTimeout.Seconds(),
+				"max_output_bytes":   s.cfg.MaxOutput,
+				"max_upload_bytes":   s.cfg.MaxUpload,
+				"max_jobs":           s.cfg.MaxJobs,
+				"job_retention":      s.cfg.JobRetention,
+				"job_max_timeout_s":  s.cfg.JobMaxTimeout.Seconds(),
+				"artifact_retention": s.cfg.ArtifactRetention,
+				"protocol_version":   ProtocolVersion,
+				"capabilities":       capabilities(),
 			})
 		case "/__download", "/download":
 			if err := s.checkToken(r); err != nil {
@@ -204,6 +232,13 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			s.sendJSON(w, r, http.StatusOK, result)
 		case "/__upload", "/upload":
 			result, err := s.handleUpload(r)
+			if err != nil {
+				s.handleError(w, r, err)
+				return
+			}
+			s.sendJSON(w, r, http.StatusOK, result)
+		case "/__pack", "/pack":
+			result, err := s.handlePack(r)
 			if err != nil {
 				s.handleError(w, r, err)
 				return
@@ -337,6 +372,11 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	return s.serveFile(w, r, path, filepath.Base(path))
+}
+
+// serveFile streams a regular file with Range/HEAD support via http.ServeContent.
+func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, path, downloadName string) error {
 	fi, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -353,22 +393,15 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) error {
 	}
 	defer f.Close()
 
-	name := filepath.Base(path)
+	if downloadName == "" {
+		downloadName = filepath.Base(path)
+	}
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
-	h.Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
-	h.Set("Content-Disposition", "attachment; filename=\""+asciiFallback(name)+"\"; filename*=UTF-8''"+rfc5987Escape(name))
+	h.Set("Content-Disposition", "attachment; filename=\""+asciiFallback(downloadName)+"\"; filename*=UTF-8''"+rfc5987Escape(downloadName))
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
-		return nil
-	}
-	buf := make([]byte, 64*1024)
-	_, copyErr := io.CopyBuffer(w, f, buf)
-	if copyErr != nil && !errors.Is(copyErr, io.ErrClosedPipe) {
-		s.log.Debug("download write interrupted", "path", path, "err", copyErr)
-	}
+	http.ServeContent(w, r, downloadName, fi.ModTime(), f)
 	return nil
 }
 
@@ -401,6 +434,10 @@ func (s *Server) handleUpload(r *http.Request) (any, error) {
 	if length > s.cfg.MaxUpload {
 		return nil, apiErr(http.StatusRequestEntityTooLarge, "upload too large (max %d bytes)", s.cfg.MaxUpload)
 	}
+	expectedSHA, err := uploadChecksum(r)
+	if err != nil {
+		return nil, err
+	}
 	parent := filepath.Dir(path)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return nil, apiErr(http.StatusBadRequest, "cannot create parent directory: %v", err)
@@ -417,13 +454,20 @@ func (s *Server) handleUpload(r *http.Request) (any, error) {
 		}
 	}()
 
-	written, copyErr := io.CopyN(tmp, r.Body, length)
+	hasher := sha256.New()
+	buf := make([]byte, 64*1024)
+	written, copyErr := io.CopyBuffer(io.MultiWriter(tmp, hasher), io.LimitReader(r.Body, length), buf)
 	closeErr := tmp.Close()
 	if copyErr != nil || written != length {
 		return nil, apiErr(http.StatusBadRequest, "request body truncated (%d bytes missing)", length-written)
 	}
 	if closeErr != nil {
 		return nil, apiErr(http.StatusInternalServerError, "cannot finish upload: %v", closeErr)
+	}
+	sum := hasher.Sum(nil)
+	if expectedSHA != nil && subtle.ConstantTimeCompare(expectedSHA, sum) != 1 {
+		return nil, apiErr(http.StatusBadRequest, "upload checksum mismatch: expected %s, got %s",
+			hex.EncodeToString(expectedSHA), hex.EncodeToString(sum))
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return nil, apiErr(http.StatusBadRequest, "cannot move upload into place: %v", err)
@@ -433,15 +477,39 @@ func (s *Server) handleUpload(r *http.Request) (any, error) {
 		"ok":          true,
 		"path":        path,
 		"size":        length,
+		"sha256":      hex.EncodeToString(sum),
 		"duration_ms": time.Since(started).Milliseconds(),
 	}, nil
 }
 
+// uploadChecksum reads an optional expected SHA-256 from the query string or
+// the X-Upload-SHA256 header. A non-empty invalid value is a 400 error.
+func uploadChecksum(r *http.Request) ([]byte, error) {
+	raw := strings.TrimSpace(r.Header.Get("X-Upload-SHA256"))
+	if raw == "" {
+		if values, ok := r.URL.Query()["sha256"]; ok && len(values) > 0 {
+			raw = strings.TrimSpace(values[0])
+		}
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) != 64 {
+		return nil, apiErr(http.StatusBadRequest, "'sha256' must be a 64-character hex string")
+	}
+	decoded, err := hex.DecodeString(raw)
+	if err != nil {
+		return nil, apiErr(http.StatusBadRequest, "'sha256' must be a 64-character hex string")
+	}
+	return decoded, nil
+}
+
 type execRequest struct {
-	Command string
-	Cwd     string
-	Timeout float64
-	Env     map[string]string
+	Command   string
+	Cwd       string
+	Timeout   float64
+	Env       map[string]string
+	Artifacts []artifactSpec
 }
 
 func parseExecRequest(raw []byte, cfg Config) (execRequest, error) {
@@ -459,14 +527,29 @@ func parseCommandRequest(raw []byte, defaultTimeout, maxTimeout time.Duration) (
 	}
 	req := execRequest{Timeout: defaultTimeout.Seconds()}
 
-	if v, ok := top["cmd"]; !ok {
-		return req, apiErr(http.StatusBadRequest, "'cmd' must be a non-empty string")
-	} else {
+	cmdRaw, hasCmd := top["cmd"]
+	if !hasCmd || bytes.Equal(bytes.TrimSpace(cmdRaw), []byte("null")) {
+		cmdRaw = nil
+	}
+	if v, ok := top["cmd_gzip_base64"]; ok && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+		var encoded string
+		if err := json.Unmarshal(v, &encoded); err != nil {
+			return req, apiErr(http.StatusBadRequest, "'cmd_gzip_base64' must be a string")
+		}
+		decoded, err := decodeGzipBase64Command(encoded, maxDecodedCommandBytes)
+		if err != nil {
+			return req, apiErr(http.StatusBadRequest, "invalid 'cmd_gzip_base64': %v", err)
+		}
+		req.Command = decoded
+	} else if cmdRaw != nil {
 		var cmd string
-		if err := json.Unmarshal(v, &cmd); err != nil || strings.TrimSpace(cmd) == "" {
+		if err := json.Unmarshal(cmdRaw, &cmd); err != nil || strings.TrimSpace(cmd) == "" {
 			return req, apiErr(http.StatusBadRequest, "'cmd' must be a non-empty string")
 		}
 		req.Command = cmd
+	} else {
+		return req, apiErr(http.StatusBadRequest,
+			"'cmd' or 'cmd_gzip_base64' must be a non-empty string")
 	}
 
 	if v, ok := top["cwd"]; ok && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
@@ -511,6 +594,14 @@ func parseCommandRequest(raw []byte, defaultTimeout, maxTimeout time.Duration) (
 		}
 		req.Env = clean
 	}
+
+	if v, ok := top["artifacts"]; ok && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+		specs, err := parseArtifactSpecs(v)
+		if err != nil {
+			return req, err
+		}
+		req.Artifacts = specs
+	}
 	return req, nil
 }
 
@@ -544,6 +635,9 @@ func (s *Server) handleExec(r *http.Request) (any, error) {
 	cwd, err := s.resolveCwd(req.Cwd)
 	if err != nil {
 		return nil, err
+	}
+	if len(req.Artifacts) > 0 {
+		return nil, apiErr(http.StatusBadRequest, "'artifacts' is only supported by /__jobs")
 	}
 	timeout := time.Duration(req.Timeout * float64(time.Second))
 	return s.runCommand(req.Command, cwd, timeout, req.Env)

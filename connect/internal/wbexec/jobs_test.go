@@ -507,6 +507,8 @@ func TestJobValidationInNewServer(t *testing.T) {
 	cfg.JobMaxTimeout = 0
 	cfg.MaxJobs = 0
 	cfg.JobRetention = 0
+	cfg.ArtifactRetention = 0
+	cfg.PacksDir = ""
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	s, err := NewServer(cfg, logger)
 	if err != nil {
@@ -514,7 +516,8 @@ func TestJobValidationInNewServer(t *testing.T) {
 	}
 	defer s.Close()
 	if s.cfg.JobTimeout != time.Hour || s.cfg.JobMaxTimeout != time.Hour ||
-		s.cfg.MaxJobs != 4 || s.cfg.JobRetention != 100 || s.cfg.JobsDir == "" {
+		s.cfg.MaxJobs != 4 || s.cfg.JobRetention != 100 || s.cfg.JobsDir == "" ||
+		s.cfg.ArtifactRetention != 20 || s.cfg.PacksDir == "" {
 		t.Fatalf("defaults not applied: %+v", s.cfg)
 	}
 }

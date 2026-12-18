@@ -9,29 +9,32 @@ import (
 )
 
 const (
-	Service = "workbuddy-exec"
-	Version = "1.1.0"
+	Service         = "workbuddy-exec"
+	Version         = "1.2.0"
+	ProtocolVersion = 2
 )
 
 // Config holds all tunables for the standalone exec server. Values are loaded
 // from WB_* environment variables so wbstack/systemd can configure it without
 // flags or config files.
 type Config struct {
-	Bind           string
-	Port           int
-	Workdir        string
-	Shell          string
-	DefaultTimeout time.Duration
-	MaxTimeout     time.Duration
-	MaxOutput      int64
-	MaxBody        int64
-	MaxUpload      int64
-	Token          string
-	JobsDir        string
-	JobTimeout     time.Duration
-	JobMaxTimeout  time.Duration
-	MaxJobs        int
-	JobRetention   int
+	Bind              string
+	Port              int
+	Workdir           string
+	Shell             string
+	DefaultTimeout    time.Duration
+	MaxTimeout        time.Duration
+	MaxOutput         int64
+	MaxBody           int64
+	MaxUpload         int64
+	Token             string
+	JobsDir           string
+	JobTimeout        time.Duration
+	JobMaxTimeout     time.Duration
+	MaxJobs           int
+	JobRetention      int
+	ArtifactRetention int
+	PacksDir          string
 }
 
 // ListenAddr returns the host:port for http.Server.
@@ -41,21 +44,23 @@ func (c Config) ListenAddr() string {
 
 func LoadConfig() Config {
 	cfg := Config{
-		Bind:           envString("WB_BIND", "0.0.0.0"),
-		Port:           envInt("WB_PORT", 3000),
-		Workdir:        envString("WB_WORKDIR", ""),
-		Shell:          envString("WB_SHELL", ""),
-		DefaultTimeout: time.Duration(envFloat("WB_TIMEOUT", 120) * float64(time.Second)),
-		MaxTimeout:     time.Duration(envFloat("WB_MAX_TIMEOUT", 600) * float64(time.Second)),
-		MaxOutput:      int64(envInt("WB_MAX_OUTPUT", 262144)),
-		MaxBody:        int64(envInt("WB_MAX_BODY", 1024*1024)),
-		MaxUpload:      int64(envInt("WB_MAX_UPLOAD", 64*1024*1024)),
-		Token:          envString("WB_EXEC_TOKEN", ""),
-		JobsDir:        envString("WB_JOBS_DIR", ""),
-		JobTimeout:     time.Duration(envFloat("WB_JOB_TIMEOUT", 3600) * float64(time.Second)),
-		JobMaxTimeout:  time.Duration(envFloat("WB_JOB_MAX_TIMEOUT", 86400) * float64(time.Second)),
-		MaxJobs:        envInt("WB_MAX_JOBS", 4),
-		JobRetention:   envInt("WB_JOB_RETENTION", 100),
+		Bind:              envString("WB_BIND", "0.0.0.0"),
+		Port:              envInt("WB_PORT", 3000),
+		Workdir:           envString("WB_WORKDIR", ""),
+		Shell:             envString("WB_SHELL", ""),
+		DefaultTimeout:    time.Duration(envFloat("WB_TIMEOUT", 120) * float64(time.Second)),
+		MaxTimeout:        time.Duration(envFloat("WB_MAX_TIMEOUT", 600) * float64(time.Second)),
+		MaxOutput:         int64(envInt("WB_MAX_OUTPUT", 262144)),
+		MaxBody:           int64(envInt("WB_MAX_BODY", 1024*1024)),
+		MaxUpload:         int64(envInt("WB_MAX_UPLOAD", 64*1024*1024)),
+		Token:             envString("WB_EXEC_TOKEN", ""),
+		JobsDir:           envString("WB_JOBS_DIR", ""),
+		JobTimeout:        time.Duration(envFloat("WB_JOB_TIMEOUT", 3600) * float64(time.Second)),
+		JobMaxTimeout:     time.Duration(envFloat("WB_JOB_MAX_TIMEOUT", 86400) * float64(time.Second)),
+		MaxJobs:           envInt("WB_MAX_JOBS", 4),
+		JobRetention:      envInt("WB_JOB_RETENTION", 100),
+		ArtifactRetention: envInt("WB_ARTIFACT_RETENTION", 20),
+		PacksDir:          envString("WB_PACKS_DIR", ""),
 	}
 	if cfg.Workdir == "" {
 		if fi, err := os.Stat("/workspace"); err == nil && fi.IsDir() {
@@ -84,6 +89,12 @@ func LoadConfig() Config {
 	}
 	if cfg.JobMaxTimeout < cfg.JobTimeout {
 		cfg.JobMaxTimeout = cfg.JobTimeout
+	}
+	if cfg.ArtifactRetention <= 0 {
+		cfg.ArtifactRetention = 20
+	}
+	if cfg.PacksDir == "" {
+		cfg.PacksDir = filepath.Join(filepath.Dir(cfg.JobsDir), "packs")
 	}
 	if cfg.Shell == "" {
 		for _, candidate := range []string{"/bin/bash", "/usr/bin/bash", "/bin/sh"} {

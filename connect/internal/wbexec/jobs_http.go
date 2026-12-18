@@ -3,43 +3,52 @@ package wbexec
 import (
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
 type jobResponse struct {
-	OK         bool    `json:"ok"`
-	ID         string  `json:"id"`
-	Command    string  `json:"cmd"`
-	Cwd        string  `json:"cwd"`
-	Timeout    float64 `json:"timeout_s"`
-	Status     string  `json:"status"`
-	ExitCode   *int    `json:"exit_code"`
-	TimedOut   bool    `json:"timed_out"`
-	CreatedAt  string  `json:"created_at"`
-	StartedAt  string  `json:"started_at,omitempty"`
-	FinishedAt string  `json:"finished_at,omitempty"`
-	DurationMs int64   `json:"duration_ms"`
-	OutputPath string  `json:"output_path"`
-	Error      string  `json:"error,omitempty"`
+	OK             bool          `json:"ok"`
+	ID             string        `json:"id"`
+	Command        string        `json:"cmd"`
+	Cwd            string        `json:"cwd"`
+	Timeout        float64       `json:"timeout_s"`
+	Status         string        `json:"status"`
+	ExitCode       *int          `json:"exit_code"`
+	TimedOut       bool          `json:"timed_out"`
+	CreatedAt      string        `json:"created_at"`
+	StartedAt      string        `json:"started_at,omitempty"`
+	FinishedAt     string        `json:"finished_at,omitempty"`
+	DurationMs     int64         `json:"duration_ms"`
+	OutputPath     string        `json:"output_path"`
+	Error          string        `json:"error,omitempty"`
+	Artifacts      []jobArtifact `json:"artifacts"`
+	ArtifactErrors []string      `json:"artifact_errors,omitempty"`
 }
 
 func jobResponseFrom(meta jobMeta) jobResponse {
+	artifacts := meta.Artifacts
+	if artifacts == nil {
+		artifacts = []jobArtifact{}
+	}
 	return jobResponse{
-		OK:         true,
-		ID:         meta.ID,
-		Command:    meta.Command,
-		Cwd:        meta.Cwd,
-		Timeout:    meta.Timeout,
-		Status:     meta.Status,
-		ExitCode:   meta.ExitCode,
-		TimedOut:   meta.TimedOut,
-		CreatedAt:  meta.CreatedAt,
-		StartedAt:  meta.StartedAt,
-		FinishedAt: meta.FinishedAt,
-		DurationMs: meta.DurationMs,
-		OutputPath: meta.OutputPath,
-		Error:      meta.Error,
+		OK:             true,
+		ID:             meta.ID,
+		Command:        meta.Command,
+		Cwd:            meta.Cwd,
+		Timeout:        meta.Timeout,
+		Status:         meta.Status,
+		ExitCode:       meta.ExitCode,
+		TimedOut:       meta.TimedOut,
+		CreatedAt:      meta.CreatedAt,
+		StartedAt:      meta.StartedAt,
+		FinishedAt:     meta.FinishedAt,
+		DurationMs:     meta.DurationMs,
+		OutputPath:     meta.OutputPath,
+		Error:          meta.Error,
+		Artifacts:      artifacts,
+		ArtifactErrors: meta.ArtifactErrors,
 	}
 }
 
@@ -94,7 +103,7 @@ func (s *Server) routeJobs(w http.ResponseWriter, r *http.Request, path string) 
 	}
 
 	parts := strings.Split(rest, "/")
-	if len(parts) > 2 || parts[0] == "" {
+	if parts[0] == "" {
 		s.sendJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": "not found"})
 		return
 	}
@@ -111,6 +120,11 @@ func (s *Server) routeJobs(w http.ResponseWriter, r *http.Request, path string) 
 		default:
 			s.methodNotAllowed(w, r, "GET, HEAD")
 		}
+		return
+	}
+
+	if len(parts) > 2 && parts[1] != "artifacts" {
+		s.sendJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": "not found"})
 		return
 	}
 
@@ -133,17 +147,70 @@ func (s *Server) routeJobs(w http.ResponseWriter, r *http.Request, path string) 
 		}
 		s.sendJSON(w, r, http.StatusOK, jobResponseFrom(meta))
 	case "artifacts":
+		if len(parts) > 2 {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				s.methodNotAllowed(w, r, "GET, HEAD")
+				return
+			}
+			s.handleJobArtifactDownload(w, r, id, strings.Join(parts[2:], "/"))
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			s.methodNotAllowed(w, r, "GET, HEAD")
 			return
 		}
-		if _, ok := s.jobs.get(id); !ok {
+		meta, ok := s.jobs.get(id)
+		if !ok {
 			s.sendJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": "job not found: " + id})
 			return
 		}
-		s.sendJSON(w, r, http.StatusOK, map[string]any{"ok": true, "id": id, "artifacts": []any{}})
+		artifacts := meta.Artifacts
+		if artifacts == nil {
+			artifacts = []jobArtifact{}
+		}
+		s.sendJSON(w, r, http.StatusOK, map[string]any{
+			"ok":        true,
+			"id":        id,
+			"artifacts": artifacts,
+		})
 	default:
 		s.sendJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": "not found"})
+	}
+}
+
+func (s *Server) handleJobArtifactDownload(w http.ResponseWriter, r *http.Request, id, name string) {
+	meta, ok := s.jobs.get(id)
+	if !ok {
+		s.sendJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": "job not found: " + id})
+		return
+	}
+	found := false
+	for _, artifact := range meta.Artifacts {
+		if artifact.Name == name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		s.sendJSON(w, r, http.StatusNotFound, map[string]any{
+			"ok": false, "error": "artifact not found: " + name,
+		})
+		return
+	}
+	root := ""
+	if meta.OutputPath != "" {
+		root = filepath.Join(filepath.Dir(meta.OutputPath), "artifacts")
+	}
+	path, valid := storedArtifactPath(root, name)
+	if !valid || root == "" {
+		s.sendJSON(w, r, http.StatusNotFound, map[string]any{
+			"ok": false, "error": "artifact not found: " + name,
+		})
+		return
+	}
+	displayName := filepath.Base(filepath.FromSlash(name))
+	if err := s.serveFile(w, r, path, displayName); err != nil {
+		s.handleError(w, r, err)
 	}
 }
 
@@ -160,8 +227,12 @@ func (s *Server) handleJobCreate(r *http.Request) (jobMeta, error) {
 	if err != nil {
 		return jobMeta{}, err
 	}
+	artifactSpecs, err := s.resolveArtifactSpecs(req.Artifacts, cwd)
+	if err != nil {
+		return jobMeta{}, err
+	}
 	timeout := time.Duration(req.Timeout * float64(time.Second))
-	return s.jobs.create(req.Command, cwd, timeout, req.Env)
+	return s.jobs.create(req.Command, cwd, timeout, req.Env, artifactSpecs)
 }
 
 func (s *Server) handleJobLogs(w http.ResponseWriter, r *http.Request, id string) {

@@ -4,7 +4,7 @@
 
 | 命令 | 作用 | 默认监听 |
 | --- | --- | --- |
-| `cmd/wbexec` | 通用控制面：`/__exec`、`/__jobs`、`/__upload`、`/__download`、`/healthz`、状态 JSON | `WB_BIND:WB_PORT`（wbstack 下为 `127.0.0.1:3101`） |
+| `cmd/wbexec` | 通用控制面：`/__exec`、`/__jobs`、`/__upload`、`/__download`、`/__pack`、`/__capabilities`、`/healthz`、状态 JSON | `WB_BIND:WB_PORT`（wbstack 下为 `127.0.0.1:3101`） |
 | `cmd/edge-helper` | nginx `auth_request` 内部 helper：按 `EDGE_HOOKS_FILE` 执行可配置钩子 | `EDGE_BIND:EDGE_PORT`（默认 `127.0.0.1:3102`） |
 
 两者都**不代理业务流量**；业务路由由应用仓库以 `ROUTES_DIR/*.conf` 提供，由 nginx 直接转发到上游。
@@ -81,6 +81,8 @@ python3 tests/smoke_stack.py
 | `WB_JOB_TIMEOUT` | `3600` | 异步任务默认超时（秒） |
 | `WB_JOB_MAX_TIMEOUT` | `86400` | 异步任务允许指定的最大超时（秒） |
 | `WB_JOB_RETENTION` | `100` | 保留的已结束任务数量（按创建时间清理最旧的，含其目录） |
+| `WB_ARTIFACT_RETENTION` | `20` | 保留任务产物目录（`<job>/artifacts/`）的最近任务数；更旧任务的产物清理但日志保留 |
+| `WB_PACKS_DIR` | `$WB_STATE_DIR/packs`（即 `JobsDir` 同级 `packs`） | `/__pack` 未指定 `output` 时的默认输出目录 |
 | `WB_EXEC_TOKEN` | 空 | 非空时要求 `X-Exec-Token` 请求头（同样适用于 `/__jobs*`） |
 | `WB_LOG_FILE` | 空 | 非空时日志追加写入该文件（wbstack 设为 `<state>/wbexec.log`），收到 `SIGUSR1` 后重开（日志轮转） |
 
@@ -88,16 +90,19 @@ python3 tests/smoke_stack.py
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /`、`GET /healthz` | 状态 JSON；`/healthz` 含 uptime、限制值 |
-| `POST /__exec`、`POST /exec` | JSON `{cmd, cwd?, timeout?, env?}` → `{ok, exit_code, stdout, stderr, timed_out, truncated, cwd, duration_ms}` |
-| `POST /__upload`、`POST /upload` | 请求体为文件原始字节，`?path=<remote>`；临时文件 + 原子替换 |
-| `GET /__download`、`GET /download` | `?path=<remote>`，流式返回文件；支持 `HEAD` |
-| `POST /__jobs`、`POST /jobs` | JSON `{cmd, cwd?, timeout?, env?}` → 立即返回 `{ok, id, status: "queued"}` |
+| `GET /`、`GET /healthz` | 状态 JSON；`/healthz` 含 uptime、限制值、`protocol_version`、`capabilities` |
+| `GET /__capabilities`、`GET /capabilities` | 能力探测：`{ok, service, version, protocol_version: 2, capabilities: [...]}` |
+| `POST /__exec`、`POST /exec` | JSON `{cmd?, cmd_gzip_base64?, cwd?, timeout?, env?}` → `{ok, exit_code, stdout, stderr, timed_out, truncated, cwd, duration_ms}` |
+| `POST /__upload`、`POST /upload` | 请求体为文件原始字节，`?path=<remote>`；流式写临时文件 + 可选 SHA-256 校验（`X-Upload-SHA256` 或 `?sha256=`）+ 原子替换 |
+| `GET /__download`、`GET /download` | `?path=<remote>`，流式返回文件；支持 `HEAD`、`Range`（206/416） |
+| `POST /__pack`、`POST /pack` | JSON `{path, format?, output?}` 调用系统 `tar`/`gzip`/`zstd` 打包目录或文件；临时文件 + 原子替换，返回 `size`/`sha256` |
+| `POST /__jobs`、`POST /jobs` | JSON `{cmd?, cmd_gzip_base64?, cwd?, timeout?, env?, artifacts?}` → 立即返回 `{ok, id, status: "queued"}` |
 | `GET /__jobs`、`GET /jobs` | `{ok, jobs, count}`，按创建时间倒序；不返回 `env` |
-| `GET /__jobs/<id>` | 任务详情（状态、退出码、起止时间、cwd、输出路径等）；不返回 `env` |
+| `GET /__jobs/<id>` | 任务详情（状态、退出码、起止时间、cwd、输出路径、`artifacts`、`artifact_errors` 等）；不返回 `env` |
 | `GET /__jobs/<id>/logs` | `text/plain`，完整合并日志（stdout+stderr），支持 `HEAD`/Range；`?follow=1` 切换为 SSE 实时日志 |
 | `POST /__jobs/<id>/cancel` | 取消 `queued` 或 `running` 任务；运行中会杀掉整个进程组并等待收尾 |
-| `GET /__jobs/<id>/artifacts` | 第一版固定返回 `{ok, id, artifacts: []}`（产物在阶段 B4 实现） |
+| `GET /__jobs/<id>/artifacts` | `{ok, id, artifacts: [{name, size, sha256}]}` |
+| `GET /__jobs/<id>/artifacts/<name>` | 下载任务产物（支持 `HEAD`/Range），`<name>` 可包含目录层级 |
 
 实现要点：
 
@@ -115,8 +120,12 @@ python3 tests/smoke_stack.py
   （JSON 含 `status`、`exit_code`、`timed_out`、`offset`、`finished_at`）并关闭连接。已完成任务也走同一套文件回放。
 - 慢客户端或断开连接只影响该 SSE handler（写超时后退出），任务进程与日志文件不受影响；日志始终完整落盘。
 - 路径经 `filepath.Abs` 解析；相对路径基于 `Workdir`。当前**不做沙箱/jail 限制**（服务本身即远程 shell）。
-- `/__download` 用 `http.ServeContent` 流式发送并设置 `Content-Disposition`。
-- 上传在目标同目录创建临时文件，写完后 `rename` 原子替换；请求缺 `Content-Length` 或超限返回 4xx/413。
+- `/__download` 用 `http.ServeContent` 流式发送并设置 `Content-Disposition`，支持 Range/HEAD。
+- 上传在目标同目录创建临时文件，按块流式写入并计算 SHA-256；写完校验后 `rename` 原子替换；请求缺 `Content-Length`、截断、超限或校验失败返回 4xx/413，且不留下目标或临时文件。
+- `cmd_gzip_base64` 与 `cmd` 二选一；同时存在时优先压缩字段。解码/decompress 失败返回 400 并指明字段。
+- 任务 `artifacts` 接受路径字符串或 `{path, name}` 对象（最多 32 项、名称不可重复且不能包含路径分隔符）；
+  成功任务结束时复制/硬链接到 `<jobDir>/artifacts/` 并计算大小与 SHA-256（失败任务不收集产物）。
+  `WB_ARTIFACT_RETENTION` 清理较旧任务的产物目录。
 - 日志默认写 `stderr`；`WB_LOG_FILE` 非空（wbstack 启动时设置）时追加写入该文件，收到 `SIGUSR1` 后重开文件
   （`internal/logfile`）。wbstack 按 rename 轮转后发送该信号，进程重启后继续写当前日志。
 

@@ -12,15 +12,20 @@ The share link is opened once to obtain the WorkBuddy gateway cookie
 import argparse
 import base64
 import gzip
+import hashlib
 import http.cookiejar
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
 DEFAULT_TIMEOUT = 120.0
+USER_AGENT = "wbexec/0.3"
+CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+CONTENT_RANGE_TOTAL_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
 
 
 def _origin(url):
@@ -39,7 +44,7 @@ def _post_json(opener, url, payload, timeout, token=None):
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "wbexec/0.1",
+        "User-Agent": USER_AGENT,
     }
     if token:
         headers["X-Exec-Token"] = token
@@ -48,48 +53,161 @@ def _post_json(opener, url, payload, timeout, token=None):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _probe_capabilities(opener, origin, timeout, token):
+    """Fetch protocol capabilities; old servers simply return an empty dict."""
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    if token:
+        headers["X-Exec-Token"] = token
+    url = origin + "/__capabilities"
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with opener.open(req, timeout=min(timeout, 10)) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _supports_compressed_cmd(caps):
+    if not isinstance(caps, dict):
+        return False
+    version = caps.get("protocol_version")
+    if isinstance(version, int) and version >= 2:
+        return True
+    capabilities = caps.get("capabilities")
+    return isinstance(capabilities, list) and "cmd_gzip_base64" in capabilities
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _upload_file(opener, origin, local, remote, timeout, token):
-    with open(local, "rb") as f:
-        data = f.read()
+    size = os.path.getsize(local)
+    sha256 = _file_sha256(local)
     url = origin + "/__upload?path=" + urllib.parse.quote(remote, safe="")
     headers = {
         "Content-Type": "application/octet-stream",
         "Accept": "application/json",
-        "User-Agent": "wbexec/0.1",
-        "Content-Length": str(len(data)),
+        "User-Agent": USER_AGENT,
+        "Content-Length": str(size),
+        "X-Upload-SHA256": sha256,
     }
     if token:
         headers["X-Exec-Token"] = token
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    # Pass the open file object as urllib's body: http.client streams it in
+    # blocks instead of loading the whole file into memory.
+    with open(local, "rb") as f:
+        req = urllib.request.Request(url, data=f, headers=headers, method="POST")
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
 
-def _download_file(opener, origin, remote, local, timeout, token):
+def _parse_content_range(value):
+    if not value:
+        return None
+    match = CONTENT_RANGE_RE.match(value.strip())
+    if not match:
+        return None
+    start = int(match.group(1))
+    total = None if match.group(3) == "*" else int(match.group(3))
+    return start, total
+
+
+def _parse_content_range_total(value):
+    if not value:
+        return None
+    match = CONTENT_RANGE_TOTAL_RE.match(value.strip())
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _remove_quietly(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _download_file(opener, origin, remote, local, timeout, token, resume=True):
     url = origin + "/__download?path=" + urllib.parse.quote(remote, safe="")
-    headers = {"User-Agent": "wbexec/0.1"}
-    if token:
-        headers["X-Exec-Token"] = token
-    req = urllib.request.Request(url, headers=headers, method="GET")
     tmp = local + ".part"
     parent = os.path.dirname(os.path.abspath(local))
     if parent:
         os.makedirs(parent, exist_ok=True)
+    if not resume:
+        _remove_quietly(tmp)
+    existing = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+    headers = {"User-Agent": USER_AGENT}
+    if token:
+        headers["X-Exec-Token"] = token
+    if existing > 0:
+        headers["Range"] = "bytes=%d-" % existing
+    req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with opener.open(req, timeout=timeout) as resp, open(tmp, "wb") as f:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        resp = opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416 and existing > 0:
+            total = _parse_content_range_total(exc.headers.get("Content-Range"))
+            if total is not None and total == existing:
+                os.replace(tmp, local)
+                return total, existing
+            _remove_quietly(tmp)
+        elif 400 <= exc.code < 500:
+            _remove_quietly(tmp)
         raise
+
+    with resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        expected_total = None
+        if status == 206:
+            parsed = _parse_content_range(resp.headers.get("Content-Range"))
+            if parsed is None or parsed[0] != existing:
+                _remove_quietly(tmp)
+                raise IOError(
+                    "server returned unexpected Content-Range: %s"
+                    % resp.headers.get("Content-Range")
+                )
+            expected_total = parsed[1]
+            mode = "ab"
+            resumed_from = existing
+        elif status == 200:
+            existing = 0
+            resumed_from = 0
+            content_length = resp.headers.get("Content-Length")
+            if content_length and content_length.isdigit():
+                expected_total = int(content_length)
+            mode = "wb"
+        else:
+            raise IOError("unexpected HTTP status %s" % status)
+
+        written = existing
+        try:
+            with open(tmp, mode) as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    written += len(chunk)
+        except Exception:
+            # Keep the partial .part file so the next run can resume from it.
+            raise
+        if expected_total is not None and written != expected_total:
+            raise IOError(
+                "download incomplete (%d of %d bytes); rerun to resume"
+                % (written, expected_total)
+            )
     os.replace(tmp, local)
-    return os.path.getsize(local)
+    return written, resumed_from
 
 
 def main(argv=None):
@@ -136,6 +254,11 @@ def main(argv=None):
         "--output", metavar="LOCAL", help="local output path for --download"
     )
     parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="discard an existing .part file before downloading",
+    )
+    parser.add_argument(
         "command",
         nargs=argparse.REMAINDER,
         help='shell command string, e.g. -- "ls -la /workspace"',
@@ -176,7 +299,7 @@ def main(argv=None):
 
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    base_headers = {"User-Agent": "wbexec/0.1"}
+    base_headers = {"User-Agent": USER_AGENT}
 
     # Direct EasyTier/3000 URLs need no share-link cookie; only open the
     # WorkBuddy share link first when a ?sharecode= is present.
@@ -229,13 +352,14 @@ def main(argv=None):
         remote = args.remote or args.download
         local = args.output or os.path.basename(remote.rstrip("/")) or "download"
         try:
-            size = _download_file(
+            size, resumed_from = _download_file(
                 opener,
                 origin,
                 remote,
                 local,
                 timeout=args.timeout + 15,
                 token=args.token,
+                resume=not args.no_resume,
             )
         except urllib.error.HTTPError as exc:
             body = _decode_body(exc.read(8192))
@@ -249,21 +373,37 @@ def main(argv=None):
             print("wbexec: download failed: %s" % exc, file=sys.stderr)
             return 1
         if args.json:
+            result = {"ok": True, "path": local, "size": size}
+            if resumed_from:
+                result["resumed_from"] = resumed_from
+            print(json.dumps(result, ensure_ascii=False))
+        elif resumed_from:
             print(
-                json.dumps(
-                    {"ok": True, "path": local, "size": size}, ensure_ascii=False
-                )
+                "downloaded %d bytes -> %s (resumed from %d)"
+                % (size, local, resumed_from)
             )
         else:
             print("downloaded %d bytes -> %s" % (size, local))
         return 0
 
-    # WorkBuddy's share gateway sits behind Tencent Cloud WAF, which blocks
-    # many plaintext command payloads. Always send the command gzip+base64
-    # encoded so the wrapper is the only thing WAF sees.
-    b64 = base64.b64encode(gzip.compress(command.encode("utf-8"))).decode("ascii")
-    wrapped = "echo %s | base64 -d | gunzip | bash" % b64
-    payload = {"cmd": wrapped, "timeout": args.timeout}
+    # WorkBuddy's share gateway sits behind Tencent Cloud WAF. When the server
+    # advertises protocol v2 (cmd_gzip_base64), send the command compressed
+    # directly; older servers fall back to the legacy shell wrapper.
+    protocol = os.environ.get("WB_EXEC_PROTOCOL", "auto").strip().lower()
+    use_v2 = False
+    if protocol in ("v2", "2", "compressed"):
+        use_v2 = True
+    elif protocol not in ("legacy", "1", "shell"):
+        caps = _probe_capabilities(opener, origin, 10, args.token)
+        use_v2 = _supports_compressed_cmd(caps)
+    payload = {"timeout": args.timeout}
+    if use_v2:
+        payload["cmd_gzip_base64"] = base64.b64encode(
+            gzip.compress(command.encode("utf-8"))
+        ).decode("ascii")
+    else:
+        b64 = base64.b64encode(gzip.compress(command.encode("utf-8"))).decode("ascii")
+        payload["cmd"] = "echo %s | base64 -d | gunzip | bash" % b64
     if args.cwd:
         payload["cwd"] = args.cwd
     if env_extra:

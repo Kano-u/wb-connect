@@ -8,7 +8,7 @@ WorkBuddy 云端沙箱的**通用网络接入层**：一个 nginx 数据面 + �
 ```text
 公网 :3000
   ▼ nginx（唯一公网端口，按配置渲染 routes.d）
-  ├─ 控制面 /__exec、/__jobs、/__upload、/__download、/healthz → Go wbexec :3101
+  ├─ 控制面 /__exec、/__jobs、/__upload、/__download、/__pack、/__capabilities、/healthz → Go wbexec :3101
   ├─ /sw.js → 自销毁 Service Worker
   ├─ /_internal/<hook> → Go edge-helper :3102（cookie-login / json-header 钩子）
   └─ 业务路由（ROUTES_DIR/*.conf，占位符 @@KEY@@ 从 wb.env 渲染）
@@ -68,7 +68,7 @@ python3 bin/wbstack --config <env> rotate-logs     # 手动轮转日志（start 
 WorkBuddy 部署后在拿到分享链接前可能还不知道 `SANDBOX_HOST`，`bootstrap.sh` 会先用 `localhost` 生成配置；
 拿到真实域名后修改 `/workspace/etc/wb.env` 的 `SANDBOX_HOST` 并执行 `wbstack restart` 即可。
 
-## 异步任务（B1）
+## 异步任务（B1/B2）
 
 长任务（编译、模型处理、长时间下载）使用 `/__jobs`，同步 `/__exec` 行为保持不变：
 
@@ -95,6 +95,45 @@ curl -sS -X POST "$BASE/__jobs/<id>/cancel"  # 取消 queued/running，杀掉整
   重连时带 `?offset=N` 或请求头 `Last-Event-ID: N` 从文件续读。已完成任务同样从文件回放，任务终态发送
   `event: end` 后关闭。客户端断开或读得慢不会停止任务，也不会丢日志。
 - 请求体参数校验复用 `/__exec`；`WB_EXEC_TOKEN` 同样保护 `/__jobs*`。
+
+## 文件传输（B3）
+
+- 上传：客户端以文件对象流式请求（`Content-Length` 预先给出），服务端按 64 KiB 块写入目标同目录临时文件，
+  同时流式计算 SHA-256，完成后原子 `rename`；中断、截断或校验失败不会留下目标文件或临时文件。
+  - 可选校验：请求头 `X-Upload-SHA256: <hex>` 或 query `?sha256=<hex>`；不匹配返回 `400`。
+  - 响应包含 `{ok, path, size, sha256, duration_ms}`。
+- 下载：`/__download` 支持 HTTP `Range`（`206 Partial Content`、`Content-Range`、无效范围 `416`、`HEAD`）。
+- 客户端 `client/wbexec.py --upload` 分块读取并计算校验和；`--download` 写入 `.part` 临时文件，
+  网络中断后保留 `.part`，下次运行自动带 `Range` 续传，完成后原子替换（`--no-resume` 可强制重下）。
+
+## 目录打包与任务产物（B4）
+
+```bash
+# 打包目录/文件（format: tar.gz 默认 / tar / tar.zst；省略 output 时写到 WB_PACKS_DIR）
+curl -sS "$BASE/__pack" -H 'Content-Type: application/json' \
+  -d '{"path":"/workspace/project","format":"tar.gz","output":"/workspace/out/project.tar.gz"}'
+# => {"ok":true,"path":...,"format":...,"size":...,"sha256":...,"duration_ms":...}
+
+# 异步任务声明产物目录（相对路径基于任务 cwd；也支持 {"path":"dist","name":"build"}）
+curl -sS "$BASE/__jobs" -H 'Content-Type: application/json' \
+  -d '{"cmd":"make build","cwd":"/workspace/project","artifacts":["dist"]}'
+curl -sS "$BASE/__jobs/<id>"                         # artifacts: [{name,size,sha256}]
+curl -sS "$BASE/__jobs/<id>/artifacts"               # 产物列表
+curl -sS "$BASE/__jobs/<id>/artifacts/dist/app.js"   # 下载产物（支持 Range/HEAD）
+```
+
+- 打包调用系统 `tar`/`gzip`/`zstd`，写临时文件后原子替换；失败返回明确错误，不覆盖已有输出。
+- 任务成功结束时把声明的文件/目录硬链接（不可用时复制）到 `$WB_JOBS_DIR/<id>/artifacts/` 并计算大小与 SHA-256；
+  任务日志 `output.log` 与产物分开保存、互不覆盖。成功任务缺失的产物路径记录在 `artifact_errors`；失败任务不收集产物。
+- `WB_ARTIFACT_RETENTION`（默认 20）限制保留产物的最近任务数；更旧任务的 `artifacts/` 会被清理，日志仍保留。
+
+## 压缩命令协议（B5）
+
+- `POST /__exec` 与 `POST /__jobs` 支持可选字段 `cmd_gzip_base64`（命令 UTF-8 → gzip → base64）；
+  服务端直接解码执行，原始 `cmd` 字段继续兼容。解码失败、空命令、非 UTF-8 或解压后超过 1 MiB 返回 `400`。
+- 能力探测：`GET /__capabilities`（以及 `/healthz` 的 `protocol_version: 2`、`capabilities` 列表）。
+- `client/wbexec.py` 自动探测能力：新服务端使用 `cmd_gzip_base64`，旧服务端回退到 shell 包装的 `cmd`；
+  可用 `WB_EXEC_PROTOCOL=legacy` 强制旧协议。
 
 ## 配置版本与运行状态
 
@@ -139,9 +178,10 @@ python3 -m unittest discover -s tests -v      # wbstack 单元测试（跨平台
 python3 tests/smoke_stack.py
 ```
 
-冒烟测试覆盖：控制面 exec/upload/download、异步任务创建/查询/取消/失败/日志、`/sw.js`、钩子与令牌轮换、
+冒烟测试覆盖：控制面 exec/upload/download、流式上传校验与 Range 下载、目录打包与任务产物、压缩命令协议、
+异步任务创建/查询/取消/失败/日志、`/sw.js`、钩子与令牌轮换、
 路由前缀剥离、WebSocket 升级头、未知路径 404，以及 `reload` 生效与失败保留旧配置、配置版本头、`PENDING` 状态、
-重复路由拒绝、日志轮转与重开、`diagnostics`。
+重复路由拒绝、日志轮转与重开、`diagnostics`。客户端测试见 `tests/test_client.py`。
 
 ## 安全说明
 

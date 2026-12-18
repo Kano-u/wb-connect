@@ -22,8 +22,10 @@ nginx（唯一公网端口，数据面）
   ├─ /                          → 127.0.0.1:3101  wbexec 状态 JSON
   ├─ /__exec /exec              → 127.0.0.1:3101  wbexec 命令执行
   ├─ /__jobs /jobs              → 127.0.0.1:3101  wbexec 异步任务
-  ├─ /__upload /upload          → 127.0.0.1:3101  wbexec 上传
-  ├─ /__download /download      → 127.0.0.1:3101  wbexec 下载
+  ├─ /__upload /upload          → 127.0.0.1:3101  wbexec 上传（流式、校验和）
+  ├─ /__download /download      → 127.0.0.1:3101  wbexec 下载（Range）
+  ├─ /__pack /pack              → 127.0.0.1:3101  wbexec 目录打包
+  ├─ /__capabilities            → 127.0.0.1:3101  wbexec 协议能力探测
   ├─ /healthz                   → 127.0.0.1:3101  wbexec 健康检查
   ├─ /sw.js                     → 自销毁 Service Worker（防根作用域 SW 劫持）
   ├─ include ROUTES_DIR/*.conf  → 应用仓库提供的路由（由 wbstack 渲染占位符）
@@ -76,10 +78,10 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 - 分享网关会改写 `Host`。需要外部 Host 的上游应在路由片段里把 `Host`/`X-Forwarded-Host` 明确设为
   `@@SANDBOX_HOST@@`（例如 dsh 的 Origin 校验），不要直接透传 `$host`。
 
-### 4.1 异步任务（B1）
+### 4.1 异步任务（B1/B2/B4）
 
-- `POST/GET /__jobs`、`GET /__jobs/<id>`、`GET /__jobs/<id>/logs`、`POST /__jobs/<id>/cancel`，
-  以及预留的 `GET /__jobs/<id>/artifacts`（B4 前返回空列表）。
+- `POST/GET /__jobs`、`GET /__jobs/<id>`、`GET /__jobs/<id>/logs`、`POST /__jobs/<id>/cancel`、
+  `GET /__jobs/<id>/artifacts`、`GET /__jobs/<id>/artifacts/<name>`。
 - 每个任务一个目录：`WB_JOBS_DIR/<id>/meta.json`（原子写入）和 `output.log`（完整合并日志）。
   默认 `WB_JOBS_DIR=$WB_STATE_DIR/jobs`。
 - 进程内按 `WB_MAX_JOBS` 限制并发，超出排队；`WB_JOB_RETENTION` 限制保留的已结束任务数。
@@ -90,6 +92,27 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 - `/__jobs/<id>/logs?follow=1` 为 SSE 实时日志：增量读取 `output.log` 并推送，事件 `id` 是字节偏移，
   支持 `?offset=` / `Last-Event-ID` 续读；已完成任务从文件回放，终态发送 `event: end` 后关闭。
   客户端断开或慢客户端只影响该 HTTP 连接，不阻塞任务写日志。
+- 任务可声明 `artifacts`（路径或 `{path,name}`，相对任务 cwd）；成功任务结束时复制/硬链接到 `<jobDir>/artifacts/`，
+  详情与列表接口返回名称、大小、SHA-256，经专用端点下载（支持 Range）；`WB_ARTIFACT_RETENTION` 控制保留的最近任务数。
+
+### 4.2 文件传输（B3）
+
+- 上传：服务端流式写同目录临时文件（64 KiB 块）并同步计算 SHA-256，支持请求头 `X-Upload-SHA256` / query `sha256`
+  校验，成功后原子 `rename`；截断/校验失败清理临时文件，不会伪装成完整目标文件。
+- 下载：`http.ServeContent` 提供 `Range`/`HEAD`/`Accept-Ranges` 与 206/416。
+- 客户端 `client/wbexec.py`：上传以文件对象流式发送；下载使用 `.part` 临时文件并在中断后带 `Range` 续传。
+
+### 4.3 目录打包（B4）
+
+- `POST /__pack` JSON `{path, format?, output?}`，调用系统 `tar`/`gzip`/`zstd`，输出到临时文件后原子替换，
+  返回路径、大小与 SHA-256；缺少工具或命令失败返回明确错误。
+
+### 4.4 压缩命令协议（B5）
+
+- `POST /__exec`、`POST /__jobs` 可选 `cmd_gzip_base64`（UTF-8 命令的 gzip+base64），服务端直接解码执行；
+  保留原始 `cmd` 兼容。解码失败/空命令/非 UTF-8/超过 1 MiB 返回 400。
+- `GET /__capabilities` 与 `/healthz` 暴露 `protocol_version: 2` 与 `capabilities`；客户端据此自动选择协议，
+  旧服务端回退到 shell 包装的 `cmd`，`WB_EXEC_PROTOCOL=legacy` 可强制旧协议。
 
 ## 5. 配置版本、热加载与状态
 
