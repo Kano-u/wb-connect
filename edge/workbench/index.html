@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WorkBuddy 工作台</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">WB</span>
+      <div>
+        <h1>WorkBuddy 工作台</h1>
+        <p class="subtitle">wb-connect 单沙箱服务入口与任务面板</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="config-badge" class="badge muted">配置版本加载中…</span>
+      <button id="refresh-all" class="btn primary" type="button">刷新</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="global-error" class="alert error" hidden></div>
+
+    <section class="panel" id="overview">
+      <div class="panel-head">
+        <h2>当前状态</h2>
+        <span id="overview-meta" class="muted"></span>
+      </div>
+      <div id="stack-services" class="cards"></div>
+      <div id="config-summary" class="kv"></div>
+      <div id="overview-error" class="alert error" hidden></div>
+    </section>
+
+    <section class="panel" id="services">
+      <div class="panel-head">
+        <h2>服务入口</h2>
+        <button id="refresh-services" class="btn small" type="button">刷新</button>
+      </div>
+      <div id="service-list" class="service-grid"></div>
+      <p id="services-empty" class="muted" hidden>尚未配置服务。请在服务清单（SERVICES_FILE）中添加服务并执行 wbstack reload。</p>
+      <div id="services-error" class="alert error" hidden></div>
+    </section>
+
+    <section class="panel" id="jobs-section">
+      <div class="panel-head">
+        <h2>异步任务</h2>
+        <button id="refresh-jobs" class="btn small" type="button">刷新</button>
+      </div>
+      <form id="job-form" class="inline-form">
+        <label class="field grow">
+          <span>命令</span>
+          <textarea id="job-cmd" rows="2" placeholder="例如：make build" required></textarea>
+        </label>
+        <label class="field">
+          <span>工作目录（可选）</span>
+          <input id="job-cwd" type="text" placeholder="默认 WB_WORKDIR">
+        </label>
+        <label class="field narrow">
+          <span>超时（秒）</span>
+          <input id="job-timeout" type="number" min="1" step="1" placeholder="默认">
+        </label>
+        <button class="btn primary" type="submit">创建任务</button>
+      </form>
+      <p id="job-msg" class="muted"></p>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>命令</th>
+              <th>状态</th>
+              <th>退出码</th>
+              <th>创建时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="jobs-body"></tbody>
+        </table>
+      </div>
+      <p id="jobs-empty" class="muted" hidden>暂无异步任务。</p>
+      <div id="jobs-error" class="alert error" hidden></div>
+    </section>
+
+    <section class="panel" id="logs-section">
+      <div class="panel-head">
+        <h2>任务日志</h2>
+        <div class="panel-actions">
+          <button id="log-refresh" class="btn small" type="button" disabled>刷新日志</button>
+          <button id="log-follow" class="btn small" type="button" disabled>实时跟随</button>
+          <button id="log-stop" class="btn small" type="button" disabled>停止</button>
+        </div>
+      </div>
+      <p class="muted">当前任务：<code id="log-job-id">未选择</code> <span id="log-status"></span></p>
+      <pre id="job-log" class="log-view" tabindex="0">选择一个任务后查看日志。</pre>
+      <div id="logs-error" class="alert error" hidden></div>
+    </section>
+
+    <section class="panel" id="files-section">
+      <div class="panel-head">
+        <h2>文件上传与下载</h2>
+      </div>
+      <div class="file-grid">
+        <form id="upload-form" class="inline-form">
+          <h3>上传文件</h3>
+          <label class="field grow">
+            <span>目标路径（服务器端）</span>
+            <input id="upload-path" type="text" placeholder="/workspace/example.txt" required>
+          </label>
+          <label class="field grow">
+            <span>选择本地文件</span>
+            <input id="upload-file" type="file" required>
+          </label>
+          <button class="btn primary" type="submit">上传</button>
+          <p id="upload-result" class="muted"></p>
+        </form>
+        <form id="download-form" class="inline-form">
+          <h3>下载文件</h3>
+          <label class="field grow">
+            <span>服务器端路径</span>
+            <input id="download-path" type="text" placeholder="/workspace/example.txt" required>
+          </label>
+          <button class="btn" type="submit">下载</button>
+          <p id="download-result" class="muted"></p>
+        </form>
+      </div>
+      <div id="files-error" class="alert error" hidden></div>
+    </section>
+
+    <section class="panel" id="diagnostics-section">
+      <div class="panel-head">
+        <h2>资源与网络诊断</h2>
+        <div class="panel-actions">
+          <label class="check-label"><input id="diag-no-network" type="checkbox"> 跳过网络探测</label>
+          <button id="diag-btn" class="btn small" type="button">运行诊断</button>
+        </div>
+      </div>
+      <p id="diag-status" class="muted"></p>
+      <div id="diag-list" class="diag-grid"></div>
+      <div id="diagnostics-error" class="alert error" hidden></div>
+    </section>
+
+    <details class="panel token-panel">
+      <summary>控制面令牌（可选）</summary>
+      <p class="muted">如果设置了 <code>WB_EXEC_TOKEN</code>，填写后任务、上传、下载请求会带上 <code>X-Exec-Token</code>。令牌只保存在当前标签页会话中。</p>
+      <input id="token-input" type="password" autocomplete="off" placeholder="WB_EXEC_TOKEN">
+    </details>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -50,10 +50,11 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 REPO = Path(__file__).resolve().parent.parent
 TEMPLATE = REPO / "edge" / "nginx.conf.tmpl"
 SW_SRC = REPO / "edge" / "sw.js"
@@ -79,6 +80,8 @@ DEFAULTS = {
     "EDGE_PORT": "3102",
     "EDGE_PUBLIC_HOST": "",
     "EDGE_HOOKS_FILE": "",
+    "WB_WORKBENCH_BIND": "127.0.0.1",
+    "WB_WORKBENCH_PORT": "3103",
     "SERVICES_FILE": "",
     "ROUTES_DIR": "",
     "ROOT_CONF_FILE": "",
@@ -143,6 +146,8 @@ def load_config(path):
     for key in list(cfg):
         if key in os.environ:
             cfg[key] = os.environ[key]
+    if path:
+        cfg["_CONFIG_PATH"] = str(Path(path).resolve())
     return cfg
 
 
@@ -263,6 +268,8 @@ def bin_marker(cfg, name):
         return "nginx"
     if name == "wbexec":
         return go_bin_path(cfg, "WBEXEC_BIN", WBEXEC_BIN) or configured_path(cfg, "WBEXEC_BIN", WBEXEC_BIN)
+    if name == "workbench":
+        return "workbench-api"
     return go_bin_path(cfg, "EDGE_HELPER_BIN", EDGE_BIN) or configured_path(cfg, "EDGE_HELPER_BIN", EDGE_BIN)
 
 
@@ -1100,10 +1107,15 @@ def build_config(cfg):
         "WB_CONTROL_PORT": cfg["WB_CONTROL_PORT"],
         "EDGE_HOST": cfg["EDGE_BIND"],
         "EDGE_PORT": cfg["EDGE_PORT"],
+        "WORKBENCH_HOST": cfg["WB_WORKBENCH_BIND"],
+        "WORKBENCH_PORT": cfg["WB_WORKBENCH_PORT"],
+        "WORKBENCH_DIR": (REPO / "edge" / "workbench").as_posix(),
         "PUBLIC_SCHEME": cfg["PUBLIC_SCHEME"],
         "SANDBOX_HOST": cfg["SANDBOX_HOST"],
     }
     for key, value in cfg.items():
+        if key.startswith("_"):
+            continue
         replacements.setdefault(key, str(value))
 
     route_files, warnings = read_routes(routes_src)
@@ -1408,6 +1420,17 @@ def start_edge(cfg):
     return start_service(cfg, "edge", [binary], env, binary)
 
 
+def start_workbench(cfg):
+    config_path = cfg.get("_CONFIG_PATH") or os.environ.get("WB_STACK_CONFIG") or ""
+    if not config_path:
+        raise SystemExit("cannot start workbench API without config path")
+    script = str(Path(__file__).resolve())
+    python = sys.executable or "python3"
+    cmd = [python, script, "--config", config_path, "workbench-api"]
+    env = {"WB_LOG_FILE": str(log_file(cfg, "workbench"))}
+    return start_service(cfg, "workbench", cmd, env, bin_marker(cfg, "workbench"))
+
+
 def stop_pid(pid_path, marker, timeout=5.0):
     pid = read_pid(pid_path)
     if not pid:
@@ -1452,6 +1475,7 @@ def probe_services(cfg):
     for name, url in (
         ("wbexec", "http://%s:%s/healthz" % (cfg["WB_CONTROL_BIND"], cfg["WB_CONTROL_PORT"])),
         ("edge", "http://%s:%s/healthz" % (cfg["EDGE_BIND"], cfg["EDGE_PORT"])),
+        ("workbench", "http://%s:%s/healthz" % (cfg["WB_WORKBENCH_BIND"], cfg["WB_WORKBENCH_PORT"])),
         ("nginx", public_origin(cfg) + "/healthz"),
     ):
         pid = read_pid(pid_file(cfg, name))
@@ -1521,6 +1545,7 @@ LOGS = (
     ("nginx-error", "nginx"),
     ("wbexec", "wbexec"),
     ("edge", "edge"),
+    ("workbench", "workbench"),
 )
 LOG_ALIASES = {"nginx": "nginx-error", "access": "nginx-access", "error": "nginx-error"}
 
@@ -1937,7 +1962,7 @@ def proc_details(pid):
 
 def diag_processes(cfg, services):
     out = {"status": "ok"}
-    for name in ("nginx", "wbexec", "edge"):
+    for name in ("nginx", "wbexec", "edge", "workbench"):
         info = services[name]
         entry = {"running": info["running"], "pid": info["pid"], "health": info["health"]}
         if info["running"] and info["pid"]:
@@ -2242,7 +2267,7 @@ def summarize_check(check):
         return "HTTP %s" % check["code"]
     if "nginx" in check and "wbexec" in check and "edge" in check:
         return ", ".join("%s %s" % (name, "up" if check[name]["running"] else "down")
-                         for name in ("nginx", "wbexec", "edge"))
+                         for name in ("nginx", "wbexec", "edge", "workbench") if name in check)
     if "interfaces" in check:
         return ", ".join(" ".join([item["name"]] + item.get("addresses", [])) for item in check["interfaces"])
     return ""
@@ -2264,6 +2289,180 @@ def human_bytes(value):
             return "%.1f %s" % (value, unit) if unit != "B" else "%d B" % value
         value /= 1024
     return "%d B" % value
+
+
+# ---------------------------------------------------------------------------
+# Workbench API (loopback-only JSON adapter used by edge/workbench)
+# ---------------------------------------------------------------------------
+
+def workbench_services_payload(cfg):
+    path = services_index_file(cfg)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("cannot read services index %s: %s" % (path, exc))
+    if not isinstance(data, dict):
+        raise RuntimeError("services index %s must be a JSON object" % path)
+    payload = dict(data)
+    payload["schema"] = payload.get("schema", 1)
+    payload["config_hash"] = payload.get("config_hash")
+    payload["source"] = payload.get("source")
+    if not isinstance(payload.get("services"), list):
+        payload["services"] = []
+    payload["ok"] = True
+    return payload
+
+
+def query_first(query, name, default=None):
+    values = query.get(name)
+    if not values:
+        return default
+    return values[0]
+
+
+def workbench_api_dispatch(cfg, method, path, query):
+    """Return (status, payload) for one workbench API request."""
+    if method not in ("GET", "HEAD"):
+        return 405, {"ok": False, "error": "method not allowed"}
+    if path in ("/healthz", "/api/healthz"):
+        return 200, {"ok": True, "service": "wbstack-workbench", "version": VERSION}
+    if path in ("/", "/api"):
+        return 200, {
+            "ok": True,
+            "service": "wbstack-workbench",
+            "version": VERSION,
+            "endpoints": ["/api/services", "/api/health", "/api/config", "/api/diagnostics"],
+        }
+    if path == "/api/services":
+        return 200, workbench_services_payload(cfg)
+    if path == "/api/health":
+        return 200, build_health_report(cfg)
+    if path == "/api/config":
+        services = probe_services(cfg)
+        return 200, dict({"ok": True}, **config_state(cfg, services))
+    if path == "/api/diagnostics":
+        raw_network = query_first(query, "network", "1")
+        if raw_network is None or raw_network.strip() == "":
+            raw_network = "1"
+        value = raw_network.strip().lower()
+        if value in ("1", "true", "yes", "on"):
+            include_network = True
+        elif value in ("0", "false", "no", "off"):
+            include_network = False
+        else:
+            return 400, {"ok": False, "error": "'network' must be true/false or 1/0"}
+        raw_timeout = query_first(query, "timeout")
+        if raw_timeout is not None and raw_timeout.strip() != "":
+            try:
+                timeout = float(raw_timeout)
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "error": "'timeout' must be a positive number of seconds"}
+            if not (0 < timeout <= 60):
+                return 400, {"ok": False, "error": "'timeout' must be between 0 and 60 seconds"}
+        else:
+            timeout = float_setting(cfg, "WB_DIAG_TIMEOUT", 5.0)
+        return 200, diagnose(cfg, timeout, include_network=include_network)
+    return 404, {"ok": False, "error": "not found"}
+
+
+class WorkbenchAPIHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "wbstack-workbench/" + VERSION
+    cfg = None
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[workbench] %s - %s\n" % (self.address_string(), fmt % args))
+
+    def _send_json(self, status, payload, head=False):
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if status == 405:
+            self.send_header("Allow", "GET, HEAD")
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
+    def _handle(self, method):
+        parsed = urlsplit(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        try:
+            status, payload = workbench_api_dispatch(self.cfg, method, path, query)
+        except Exception as exc:
+            status = 500
+            payload = {"ok": False, "error": "internal error: %s: %s" % (type(exc).__name__, exc)}
+        self._send_json(status, payload, head=(method == "HEAD"))
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_HEAD(self):
+        self._handle("HEAD")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def do_PATCH(self):
+        self._handle("PATCH")
+
+
+def make_workbench_handler(cfg):
+    return type("ConfiguredWorkbenchAPIHandler", (WorkbenchAPIHandler,), {"cfg": cfg})
+
+
+def install_workbench_log_reopen():
+    if not hasattr(signal, "SIGUSR1"):
+        return
+    log_path = os.environ.get("WB_LOG_FILE")
+    if not log_path:
+        return
+
+    def reopen(_signum, _frame):
+        try:
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+            if fd > 2:
+                os.close(fd)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGUSR1, reopen)
+
+
+def cmd_workbench_api(cfg, _args):
+    install_workbench_log_reopen()
+    bind = (cfg.get("WB_WORKBENCH_BIND") or "127.0.0.1").strip()
+    port = int_setting(cfg, "WB_WORKBENCH_PORT", 3103)
+    if not (1 <= port <= 65535):
+        sys.stderr.write("wbstack workbench-api: invalid WB_WORKBENCH_PORT %r\n" % cfg.get("WB_WORKBENCH_PORT"))
+        raise SystemExit(2)
+    handler = make_workbench_handler(cfg)
+    try:
+        server = ThreadingHTTPServer((bind, port), handler)
+    except OSError as exc:
+        sys.stderr.write("wbstack workbench-api: cannot listen on %s:%s: %s\n" % (bind, port, exc))
+        raise SystemExit(1)
+    server.daemon_threads = True
+    print("wbstack workbench-api listening on http://%s:%s" % (bind, port), flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 # ---------------------------------------------------------------------------
@@ -2298,6 +2497,7 @@ def cmd_check(cfg, _args):
     checks = {
         "wbexec health": "http://%s:%s/healthz" % (cfg["WB_CONTROL_BIND"], cfg["WB_CONTROL_PORT"]),
         "edge health": "http://%s:%s/healthz" % (cfg["EDGE_BIND"], cfg["EDGE_PORT"]),
+        "workbench health": "http://%s:%s/healthz" % (cfg["WB_WORKBENCH_BIND"], cfg["WB_WORKBENCH_PORT"]),
         "public health": public_origin(cfg) + "/healthz",
     }
     ok = True
@@ -2315,13 +2515,17 @@ def cmd_start(cfg, _args):
     print_warnings(built.warnings)
     wb_pid = start_wbexec(cfg)
     edge_pid = start_edge(cfg)
+    workbench_pid = start_workbench(cfg)
 
     wb_health = "http://%s:%s/healthz" % (cfg["WB_CONTROL_BIND"], cfg["WB_CONTROL_PORT"])
     edge_health = "http://%s:%s/healthz" % (cfg["EDGE_BIND"], cfg["EDGE_PORT"])
+    workbench_health = "http://%s:%s/healthz" % (cfg["WB_WORKBENCH_BIND"], cfg["WB_WORKBENCH_PORT"])
     if not wait_until(lambda: http_ok(wb_health), 8):
         raise SystemExit("wbexec failed health check: %s" % wb_health)
     if not wait_until(lambda: http_ok(edge_health), 8):
         raise SystemExit("edge helper failed health check: %s" % edge_health)
+    if not wait_until(lambda: http_ok(workbench_health), 8):
+        raise SystemExit("workbench API failed health check: %s" % workbench_health)
 
     nginx_pid = running_pid(cfg, "nginx")
     applied_now = False
@@ -2339,13 +2543,14 @@ def cmd_start(cfg, _args):
     if not wait_until(lambda: http_ok(public_health), 8):
         raise SystemExit("public nginx health check failed: %s" % public_health)
 
-    fields = {"pids": {"nginx": nginx_pid, "wbexec": wb_pid, "edge": edge_pid}}
+    fields = {"pids": {"nginx": nginx_pid, "wbexec": wb_pid, "edge": edge_pid, "workbench": workbench_pid}}
     if applied_now:
         fields.update(applied_at=utcnow(), applied_hash=built.digest)
     update_status(cfg, **fields)
 
     print("wbexec  pid=%s  %s" % (wb_pid, wb_health))
     print("edge    pid=%s  %s" % (edge_pid, edge_health))
+    print("workbench pid=%s  %s" % (workbench_pid, workbench_health))
     print("nginx   pid=%s  public=%s" % (nginx_pid, public_origin(cfg)))
     print("config  %s" % built.conf)
     print("version %s" % built.digest)
@@ -2374,6 +2579,7 @@ def cmd_reload(cfg, _args):
             "nginx": nginx_pid,
             "wbexec": running_pid(cfg, "wbexec"),
             "edge": running_pid(cfg, "edge"),
+            "workbench": running_pid(cfg, "workbench"),
         },
     )
     print("reloaded nginx pid=%s  public=%s" % (nginx_pid, public_origin(cfg)))
@@ -2388,10 +2594,11 @@ def cmd_reload(cfg, _args):
 
 def cmd_stop(cfg, _args):
     stopped = []
-    for name in ("nginx", "wbexec", "edge"):
+    for name in ("nginx", "wbexec", "edge", "workbench"):
         if stop_pid(pid_file(cfg, name), bin_marker(cfg, name)):
             stopped.append(name)
-    update_status(cfg, pids={"nginx": None, "wbexec": None, "edge": None}, stopped_at=utcnow())
+    update_status(cfg, pids={"nginx": None, "wbexec": None, "edge": None, "workbench": None},
+                  stopped_at=utcnow())
     print("stopped: %s" % (", ".join(stopped) if stopped else "nothing"))
 
 
@@ -2402,7 +2609,7 @@ def cmd_restart(cfg, args):
 
 def cmd_status(cfg, _args):
     services = probe_services(cfg)
-    for name in ("wbexec", "edge", "nginx"):
+    for name in ("wbexec", "edge", "workbench", "nginx"):
         info = services[name]
         print("%-8s %-10s health=%s" % (
             name,
@@ -2425,13 +2632,13 @@ def cmd_status(cfg, _args):
         raise SystemExit(1)
 
 
-def cmd_health(cfg, _args):
+def build_health_report(cfg):
     services = probe_services(cfg)
     config = config_state(cfg, services)
     logs = log_summary(cfg)
     disk = disk_summary(cfg)
     ok = all(info["running"] and info["health"] == "ok" for info in services.values()) and disk["ok"]
-    data = {
+    return {
         "ok": ok,
         "schema": 1,
         "wbstack_version": VERSION,
@@ -2444,7 +2651,10 @@ def cmd_health(cfg, _args):
         "disk": disk,
         "system": system_summary(),
     }
-    print(json.dumps(data, indent=2, sort_keys=True))
+
+
+def cmd_health(cfg, _args):
+    print(json.dumps(build_health_report(cfg), indent=2, sort_keys=True))
 
 
 def cmd_diagnostics(cfg, args):
@@ -2516,6 +2726,8 @@ def main(argv=None):
     p_logs.add_argument("--lines", type=int, default=80)
     p_logs.add_argument("--older", type=int, default=0, help="read rotated file N instead of the current log")
 
+    sub.add_parser("workbench-api", help=argparse.SUPPRESS)
+
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
     handlers = {
@@ -2530,6 +2742,7 @@ def main(argv=None):
         "diagnostics": cmd_diagnostics,
         "rotate-logs": cmd_rotate_logs,
         "logs": cmd_logs,
+        "workbench-api": cmd_workbench_api,
     }
     try:
         handlers[args.command](cfg, args)

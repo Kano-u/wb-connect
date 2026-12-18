@@ -28,6 +28,8 @@ nginx（唯一公网端口，数据面）
   ├─ /__capabilities            → 127.0.0.1:3101  wbexec 协议能力探测
   ├─ /healthz                   → 127.0.0.1:3101  wbexec 健康检查
   ├─ /sw.js                     → 自销毁 Service Worker（防根作用域 SW 劫持）
+  ├─ /workbench/                → 静态工作台页面（edge/workbench，由 nginx 直接提供）
+  ├─ /workbench/api/*           → 127.0.0.1:3103  wbstack workbench-api（只读 JSON）
   ├─ include RENDERED_SERVICES_DIR/*.conf → 服务清单生成的路由（由 wbstack 渲染）
   ├─ include ROUTES_DIR/*.conf  → 应用仓库提供的路由（由 wbstack 渲染占位符）
   └─ 其余                       → 404 JSON
@@ -35,6 +37,13 @@ nginx（唯一公网端口，数据面）
 edge-helper（127.0.0.1:3102，Go）
   ├─ GET /healthz               → 状态 JSON
   └─ GET <hook path>            → 按 EDGE_HOOKS_FILE 中声明的钩子处理
+
+workbench-api（127.0.0.1:3103，bin/wbstack workbench-api）
+  ├─ GET /healthz               → 状态 JSON
+  ├─ GET /api/services          → services-index.json 服务入口
+  ├─ GET /api/health            → 与 wbstack health 相同的 JSON
+  ├─ GET /api/config            → 配置版本/状态
+  └─ GET /api/diagnostics       → 与 wbstack diagnostics 相同的 JSON
 ```
 
 ## 3. 可配置扩展点
@@ -49,10 +58,11 @@ edge-helper（127.0.0.1:3102，Go）
 - `@@EDGE_HOST@@`、`@@EDGE_PORT@@`
 - 以及配置文件里的任意 `KEY` → `@@KEY@@`（例如 `@@DSH_HOST@@`、`@@DSH_PORT@@`）
 
-nginx 基础模板提供两个 upstream：
+nginx 基础模板提供三个 upstream：
 
 - `wbexec_upstream`（控制面）
 - `edge_helper_upstream`（内部鉴权 helper）
+- `workbench_upstream`（工作台只读 JSON API）
 
 路由片段可以自行声明 `auth_request` 子请求到 `edge_helper_upstream`，并注入 helper 返回的头。
 
@@ -145,6 +155,25 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 - `GET /__capabilities` 与 `/healthz` 暴露 `protocol_version: 2` 与 `capabilities`；客户端据此自动选择协议，
   旧服务端回退到 shell 包装的 `cmd`，`WB_EXEC_PROTOCOL=legacy` 可强制旧协议。
 
+### 4.5 浏览器工作台（C2）
+
+- `edge/workbench/` 是纯静态 HTML/CSS/JS 页面（`index.html`、`style.css`、`app.js`），由 nginx 通过
+  `location /workbench/` 的 `alias` 直接提供；`/workbench` 302 到 `/workbench/`。不依赖本地开发服务器或外部 CDN。
+- 页面包含服务入口、栈服务与配置版本状态、异步任务列表与日志查看（SSE 实时跟随并可断线续读）、
+  文件上传/下载、资源与网络诊断；关键操作失败时显示后端返回的 `error` 文本。
+- 状态/诊断数据来自 `wbstack workbench-api`（`WB_WORKBENCH_BIND` 默认 `127.0.0.1`，
+  `WB_WORKBENCH_PORT` 默认 `3103`），由 `wbstack start` 作为托管服务启动（PID `workbench.pid`、日志
+  `workbench.log`、`/healthz`、`wbstack stop` 停止、SIGUSR1 重开日志）。它复用 `probe_services`、
+  `config_state`、`diagnose`，不新增业务协议：
+  - `/api/services`：`services-index.json`（`ok: true`、配置哈希、服务入口列表）。
+  - `/api/health`：`wbstack health` 结构（services/config/logs/disk/system）。
+  - `/api/config`：`config` 子对象。
+  - `/api/diagnostics?network=1&timeout=5`：`wbstack diagnostics` 结构；`network=0/false` 跳过网络探测；
+    非法 `network`/`timeout` 返回 `400` JSON，未知路径 `404`，非 GET/HEAD `405`。
+- 页面中的任务、上传、下载仍直接调用已有的 `/__jobs`、`/__upload`、`/__download` 接口；设置
+  `WB_EXEC_TOKEN` 时可在页面填写令牌（只保存在当前标签页 `sessionStorage`）。
+- nginx 的 `/workbench/`、`/workbench/api/` 响应带 `X-WB-Config` 配置版本头；`workbench-api` 只监听回环。
+
 ## 5. 配置版本、热加载与状态
 
 - 渲染结果由 `bin/wbstack` 计算 SHA-256 版本号，覆盖 nginx 实际加载的文件集：
@@ -178,10 +207,10 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 
 ## 7. 日志轮转与磁盘提醒
 
-- 日志：`nginx-access`、`nginx-error`、`wbexec`、`edge`（`$WB_STATE_DIR/<name>.log`）。
+- 日志：`nginx-access`、`nginx-error`、`wbexec`、`edge`、`workbench`（`$WB_STATE_DIR/<name>.log`）。
 - 达到 `WB_LOG_MAX_BYTES`（默认 5 MiB）后 rename 为 `.1`，历史依次后移，只保留 `WB_LOG_KEEP`（默认 3）个。
-- 轮转后向属主进程发 `SIGUSR1`：nginx 重开日志；wbexec/edge-helper 通过 `internal/logfile` 重开日志文件
-  （`WB_LOG_FILE` / `EDGE_LOG_FILE` 环境变量指定路径）。进程重启后继续写当前日志。
+- 轮转后向属主进程发 `SIGUSR1`：nginx 重开日志；wbexec/edge-helper 通过 `internal/logfile` 重开日志文件，
+  workbench-api 重开 `WB_LOG_FILE`（`WB_LOG_FILE` / `EDGE_LOG_FILE` 环境变量指定路径）。进程重启后继续写当前日志。
 - 触发时机：每次 `wbstack start`（含 `boot.sh` 看护循环）以及 `wbstack rotate-logs [--force]`，不依赖 systemd/cron。
 - `status` / `health` 输出日志总大小、上限估算与状态目录/工作目录/根文件系统剩余空间；
   `WB_DISK_MIN_FREE_MB`（默认 256）以下时 `status` 退出码非零并告警。
@@ -192,7 +221,7 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 `status: ok|fail|skipped`、`ms`，失败带 `error`）：
 
 - 本地：`cpu`（核数/负载/cgroup 配额）、`memory`（/proc/meminfo + cgroup 限额）、`disk`、`inodes`、
-  `ports`（`ss -lntup`，无 `ss` 时回退 `/proc/net/{tcp,tcp6,udp,udp6}`）、`processes`（nginx/wbexec/edge 状态、
+  `ports`（`ss -lntup`，无 `ss` 时回退 `/proc/net/{tcp,tcp6,udp,udp6}`）、`processes`（nginx/wbexec/edge/workbench 状态、
   RSS、uptime）、`services`（从 `rendered-services.d`/`rendered-routes.d` 提取的字面量 `proxy_pass` 上游 TCP 探测）。
 - 网络（可用 `--no-network` 跳过）：`dns`（`getent ahostsv4` 或带超时的 getaddrinfo）、`http`、`https`
   （`WB_DIAG_HTTP_URL` / `WB_DIAG_HTTPS_URL`，带超时）、`easytier`（EasyTier 类接口信息 + 可选
@@ -210,7 +239,8 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
 | `connect/bin/edge-helper` | 回环鉴权 helper 二进制 |
 | `edge/nginx.conf.tmpl` | nginx 基础模板（不含具体应用） |
 | `edge/sw.js` | `/sw.js` 自销毁 worker |
-| `bin/wbstack` | 渲染配置、管理 wbexec/edge-helper/nginx、热加载、日志轮转、状态与诊断 |
+| `edge/workbench/` | 静态工作台页面（`index.html` / `style.css` / `app.js`） |
+| `bin/wbstack` | 渲染配置、管理 wbexec/edge-helper/workbench-api/nginx、热加载、日志轮转、状态与诊断 |
 | `stack.env.example` | 通用配置模板 |
 | `scripts/build-go.sh` | 构建 Go 二进制（默认 Linux/amd64） |
 | `scripts/bootstrap.sh` | 通用环境安装/启动（nginx + 构建 + wbstack） |
@@ -244,6 +274,7 @@ EDGE_HOOKS_FILE=/workspace/workbuddy-exec/services/hooks.json
 ```
 
 `wbstack` 会渲染 `ROUTES_DIR/*.conf` 到 `WB_STATE_DIR/rendered-routes.d/` 并启动 nginx。
+浏览器打开 `https://<SANDBOX_HOST>/workbench/` 使用工作台页面。
 配置项说明见 `stack.env.example`；Go 模块、钩子字段、控制面 API 细节见 `connect/README.md`。
 
 ## 11. 测试
@@ -262,4 +293,4 @@ python3 tests/smoke_stack.py
 冒烟测试覆盖：控制面 exec/upload/download、`/sw.js`、`cookie-login` 自动登录与 token 轮换、
 `json-header` 注入与轮换、路由前缀剥离、WebSocket 升级头透传、未知路径 404，
 以及 `reload` 生效/失败保留旧配置、版本响应头与 `status.json`、`PENDING` 状态、重复路由拒绝、
-日志轮转与 `SIGUSR1` 重开、`diagnostics` 结构。
+日志轮转与 `SIGUSR1` 重开、`diagnostics` 结构，以及工作台静态页面与 `workbench-api` 接口。

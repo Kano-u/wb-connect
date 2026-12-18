@@ -1,6 +1,6 @@
 # wb-connect
 
-WorkBuddy 云端沙箱的**通用网络接入层**：一个 nginx 数据面 + 两个 Go 服务 + 一个 Python 启动器。
+WorkBuddy 云端沙箱的**通用网络接入层**：一个 nginx 数据面 + 两个 Go 服务 + 一个 Python 启动器（含工作台 API）。
 与具体业务解耦；业务仓库（如 `workbuddy-exec`）只通过 `routes.d/*.conf` 与 `hooks.json` 注入自己的路由和鉴权钩子。
 
 ## 组成
@@ -11,14 +11,16 @@ WorkBuddy 云端沙箱的**通用网络接入层**：一个 nginx 数据面 + �
   ├─ 控制面 /__exec、/__jobs、/__upload、/__download、/__pack、/__capabilities、/healthz → Go wbexec :3101
   ├─ /sw.js → 自销毁 Service Worker
   ├─ /_internal/<hook> → Go edge-helper :3102（cookie-login / json-header 钩子）
-  └─ 业务路由（ROUTES_DIR/*.conf，占位符 @@KEY@@ 从 wb.env 渲染）
+  ├─ /workbench/ → 静态工作台页面（nginx 直接提供 edge/workbench/）
+  ├─ /workbench/api/ → wbstack workbench-api :3103（服务入口 / 状态 / 诊断 JSON）
+  └─ 业务路由（ROUTES_DIR/*.conf 与服务清单生成路由，占位符 @@KEY@@ 从 wb.env 渲染）
 ```
 
 | 路径 | 作用 |
 | --- | --- |
-| `bin/wbstack` | 渲染 nginx 配置 + 路由片段、启动/看护 nginx/wbexec/edge-helper、热加载、日志轮转与诊断（render/start/reload/stop/restart/status/health/diagnostics/logs/rotate-logs/check） |
+| `bin/wbstack` | 渲染 nginx 配置 + 路由片段、启动/看护 nginx/wbexec/edge-helper/workbench-api、热加载、日志轮转与诊断 |
 | `connect/` | Go 模块 `connect`：`cmd/wbexec`、`cmd/edge-helper`、`internal/wbexec`、`internal/edge`、`internal/logfile` |
-| `edge/` | `nginx.conf.tmpl`、`sw.js` 模板 |
+| `edge/` | `nginx.conf.tmpl`、`sw.js` 模板、`workbench/` 静态工作台页面 |
 | `client/wbexec.py` | 控制接口本地客户端（执行/上传/下载；异步任务直接调用 `/__jobs`） |
 | `scripts/build-go.sh` | 构建 Go 二进制到 `connect/bin/` |
 | `scripts/bootstrap.sh` | 通用首次部署：安装 nginx、写配置、构建、启动 |
@@ -172,6 +174,33 @@ curl -sS "$BASE/__jobs/<id>/artifacts/dist/app.js"   # 下载产物（支持 Ran
 - 配置哈希覆盖生成的 `rendered-services.d/*.conf`，修改清单即产生新的 `X-WB-Config` 版本；`nginx -t`
   报错会映射回清单中的服务来源。
 
+## 浏览器工作台（C2）
+
+通过分享链接打开 `https://<SANDBOX_HOST>/workbench/` 即可使用轻量工作台（纯静态 HTML/CSS/JS，
+由 nginx 直接提供 `edge/workbench/`，不需要本地开发服务器或外部 CDN）：
+
+- **服务入口**：读取服务清单渲染出的 `services-index.json`，显示标题、路径、上游、WebSocket/鉴权/健康检查配置。
+- **当前状态与配置版本**：显示 nginx、wbexec、edge-helper、workbench-api 的运行/健康状态、PID，以及
+  sources/disk/effective 配置版本、`PENDING` 状态、日志总量、磁盘与系统信息。
+- **异步任务与日志**：创建/列出/取消 `/__jobs` 任务；查看完整日志，或用 SSE 实时跟随（断线后按
+  `offset` 续读），并下载任务产物。
+- **文件上传与下载**：调用 `/__upload` 与 `/__download`；下载前会用 `HEAD` 探测，失败时显示后端错误信息。
+- **资源与网络诊断**：按需调用 `wbstack diagnose`（可选跳过网络探测），展示每项检查的状态、耗时、摘要与原始 JSON。
+- 设置 `WB_EXEC_TOKEN` 时，可在页面底部「控制面令牌」中填写，令牌只保存在当前标签页会话。
+
+工作台后端是只监听回环的 `wbstack workbench-api`（默认 `127.0.0.1:3103`，由 `wbstack start` 作为
+`workbench` 服务启动/停止并参与健康检查），复用现有 `probe_services` / `config_state` / `diagnose` JSON 结构：
+
+| 路径 | 返回 |
+| --- | --- |
+| `GET /workbench/api/services` | `services-index.json` 内容（服务入口、清单来源、配置哈希） |
+| `GET /workbench/api/health` | 与 `wbstack health` 相同的 JSON（服务/配置/日志/磁盘/系统） |
+| `GET /workbench/api/config` | 与 `wbstack health` 中 `config` 相同的配置状态 |
+| `GET /workbench/api/diagnostics?network=1&timeout=5` | 与 `wbstack diagnostics` 相同的 JSON；`network=0` 跳过网络探测，非法参数返回 `400` JSON 错误 |
+| `GET /workbench/api/healthz` | workbench-api 自身健康检查 |
+
+配置项 `WB_WORKBENCH_BIND`（默认 `127.0.0.1`）与 `WB_WORKBENCH_PORT`（默认 `3103`）。
+
 ## 配置版本与运行状态
 
 - 每次渲染的配置集（`nginx.conf` + root conf + `rendered-routes.d/*.conf` + `rendered-services.d/*.conf`）
@@ -185,11 +214,11 @@ curl -sS "$BASE/__jobs/<id>/artifacts/dist/app.js"   # 下载产物（支持 Ran
 ## 日志轮转与诊断
 
 - 默认单个日志到 5 MiB 后按 rename 轮转，保留 3 个历史文件（`.1`…`.3`），由 `WB_LOG_MAX_BYTES` /
-  `WB_LOG_KEEP` 调整；nginx 与两个 Go 服务收到 `SIGUSR1` 后重开当前日志文件，进程重启后继续写当前日志。
+  `WB_LOG_KEEP` 调整；nginx、两个 Go 服务与 workbench-api 收到 `SIGUSR1` 后重开当前日志文件，进程重启后继续写当前日志。
 - `wbstack status` / `health` 输出日志总大小与状态目录所在文件系统的剩余空间（`WB_DISK_MIN_FREE_MB`
   为告警阈值，默认 256 MiB）。
 - `wbstack diagnostics` 输出结构化诊断 JSON：CPU/负载、内存/swap、磁盘与 inode、监听端口、
-  nginx/wbexec/edge-helper 进程、路由里的业务上游 TCP 探测、DNS、HTTP/HTTPS 出站、EasyTier 地址。
+  nginx/wbexec/edge-helper/workbench-api 进程、路由里的业务上游 TCP 探测、DNS、HTTP/HTTPS 出站、EasyTier 地址。
   每项独立超时（`WB_DIAG_TIMEOUT`，默认 5s），单项失败不影响整体结果，也不输出环境变量值。
   `--no-network` 只跑本地检查，`--summary` 输出单行摘要。
 
@@ -220,7 +249,8 @@ python3 tests/smoke_stack.py
 冒烟测试覆盖：控制面 exec/upload/download、流式上传校验与 Range 下载、目录打包与任务产物、压缩命令协议、
 异步任务创建/查询/取消/失败/日志、`/sw.js`、钩子与令牌轮换、路由前缀剥离、WebSocket 升级头、未知路径 404、
 `reload` 生效与失败保留旧配置、配置版本头、`PENDING` 状态、重复路由拒绝、日志轮转与重开、`diagnostics`，
-以及服务清单生成路由/入口列表、与手写路由共存和清单校验报错。客户端测试见 `tests/test_client.py`。
+以及服务清单生成路由/入口列表、与手写路由共存和清单校验报错，以及工作台静态页面与 `workbench-api`
+（服务入口/状态/配置/诊断及错误路径）。客户端测试见 `tests/test_client.py`。
 
 ## 安全说明
 

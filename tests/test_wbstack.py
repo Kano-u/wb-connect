@@ -7,6 +7,7 @@ Run from the repository root:
 """
 
 import contextlib
+import http.client
 import importlib.machinery
 import importlib.util
 import io
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -569,6 +571,172 @@ class ServiceManifestTests(StackFixture):
         self.assertIn("unknown top-level field", message)
         self.assertIn("unknown top-level field(s): service", message)
         self.assertIn("invalid health.url", message)
+
+
+class WorkbenchTests(StackFixture):
+    def write_manifest(self, services):
+        path = self.tmp / "services.json"
+        path.write_text(json.dumps({"services": services}, indent=2), encoding="utf-8")
+        self.cfg["SERVICES_FILE"] = str(path)
+        return path
+
+    def start_api(self):
+        server = wbstack.ThreadingHTTPServer(
+            ("127.0.0.1", 0), wbstack.make_workbench_handler(self.cfg))
+        server.daemon_threads = True
+        port = server.server_address[1]
+        self.cfg["WB_WORKBENCH_BIND"] = "127.0.0.1"
+        self.cfg["WB_WORKBENCH_PORT"] = str(port)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return port
+
+    def api_request(self, port, method, path):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path)
+            resp = conn.getresponse()
+            body = resp.read()
+            headers = {key.lower(): value for key, value in resp.getheaders()}
+            return resp.status, headers, body
+        finally:
+            conn.close()
+
+    def test_render_adds_workbench_page_and_api_locations(self):
+        built = self.build()
+        conf = built.files["nginx.conf"]
+        self.assertIn("upstream workbench_upstream {", conf)
+        self.assertIn("server 127.0.0.1:3103;", conf)
+        self.assertIn("location = /workbench {", conf)
+        self.assertIn("location /workbench/api/ {", conf)
+        self.assertIn("proxy_pass http://workbench_upstream/api/;", conf)
+        self.assertIn("location /workbench/ {", conf)
+        self.assertIn("alias %s/;" % (REPO / "edge" / "workbench").as_posix(), conf)
+        for name in ("index.html", "style.css", "app.js"):
+            path = REPO / "edge" / "workbench" / name
+            self.assertTrue(path.is_file() and path.stat().st_size > 0, "missing %s" % path)
+
+    def test_workbench_api_services_health_diagnostics_and_errors(self):
+        manifest = self.write_manifest([
+            {
+                "name": "jupyter",
+                "title": "Jupyter Lab",
+                "path": "/jupyter/",
+                "upstream": "127.0.0.1:8888",
+                "websocket": True,
+            },
+        ])
+        port = self.start_api()
+        built = wbstack.render(self.cfg)
+
+        status, headers, body = self.api_request(port, "GET", "/healthz")
+        self.assertEqual(status, 200)
+        self.assertIn("application/json", headers.get("content-type", ""))
+        self.assertEqual(json.loads(body)["service"], "wbstack-workbench")
+
+        status, headers, body = self.api_request(port, "GET", "/api/services")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["schema"], 1)
+        self.assertEqual(payload["config_hash"], built.digest)
+        self.assertEqual(payload["source"], str(manifest))
+        self.assertEqual([item["name"] for item in payload["services"]], ["jupyter"])
+        self.assertEqual(payload["services"][0]["title"], "Jupyter Lab")
+        self.assertIs(payload["services"][0]["websocket"], True)
+
+        status, _, body = self.api_request(port, "HEAD", "/api/services")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"")
+
+        status, _, body = self.api_request(port, "GET", "/api/health")
+        self.assertEqual(status, 200)
+        health = json.loads(body)
+        for key in ("ok", "schema", "wbstack_version", "generated_at", "services",
+                    "config", "logs", "disk", "system"):
+            self.assertIn(key, health)
+        for name in ("nginx", "wbexec", "edge", "workbench"):
+            self.assertIn(name, health["services"])
+        self.assertEqual(health["config"]["hash_sources"], built.digest)
+        self.assertEqual(health["config"]["hash_disk"], built.digest)
+
+        status, _, body = self.api_request(port, "GET", "/api/config")
+        self.assertEqual(status, 200)
+        config = json.loads(body)
+        self.assertTrue(config["ok"])
+        self.assertEqual(config["hash_sources"], built.digest)
+
+        status, _, body = self.api_request(port, "GET", "/api/diagnostics?network=0&timeout=0.5")
+        self.assertEqual(status, 200)
+        report = json.loads(body)
+        for name in ("cpu", "memory", "disk", "inodes", "ports", "processes", "services"):
+            self.assertIn(name, report["checks"])
+            self.assertIn(report["checks"][name]["status"], ("ok", "fail", "skipped"))
+        self.assertNotIn("dns", report["checks"])
+        self.assertIn("summary", report)
+
+        for query, needle in (("timeout=abc", "timeout"), ("timeout=0", "timeout"),
+                              ("network=maybe", "network")):
+            status, _, body = self.api_request(port, "GET", "/api/diagnostics?" + query)
+            self.assertEqual(status, 400, (query, body))
+            self.assertFalse(json.loads(body)["ok"])
+            self.assertIn(needle, json.loads(body)["error"])
+
+        status, _, body = self.api_request(port, "GET", "/api/nope")
+        self.assertEqual(status, 404)
+        self.assertFalse(json.loads(body)["ok"])
+
+        status, headers, body = self.api_request(port, "POST", "/api/health")
+        self.assertEqual(status, 405)
+        self.assertEqual(headers.get("allow"), "GET, HEAD")
+        self.assertFalse(json.loads(body)["ok"])
+
+    def test_workbench_api_missing_and_corrupt_index(self):
+        self.cfg["SERVICES_FILE"] = ""  # no manifest
+        port = self.start_api()
+        status, _, body = self.api_request(port, "GET", "/api/services")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["services"], [])
+        self.assertIsNone(payload["config_hash"])
+
+        index = self.state / "services-index.json"
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text("{broken", encoding="utf-8")
+        status, _, body = self.api_request(port, "GET", "/api/services")
+        self.assertEqual(status, 500)
+        payload = json.loads(body)
+        self.assertFalse(payload["ok"])
+        self.assertIn("services index", payload["error"])
+
+    def test_workbench_page_assets_drive_existing_endpoints(self):
+        html = (REPO / "edge" / "workbench" / "index.html").read_text(encoding="utf-8")
+        script = (REPO / "edge" / "workbench" / "app.js").read_text(encoding="utf-8")
+        css = (REPO / "edge" / "workbench" / "style.css").read_text(encoding="utf-8")
+        for marker in ("服务入口", "当前状态", "异步任务", "任务日志", "文件上传与下载", "资源与网络诊断"):
+            self.assertIn(marker, html)
+        self.assertIn('src="app.js"', html)
+        self.assertIn('href="style.css"', html)
+        for endpoint in ("/workbench/api/services", "/workbench/api/health", "/workbench/api/diagnostics",
+                         "/__jobs", "/__upload", "/__download", "/healthz"):
+            self.assertIn(endpoint, script)
+        self.assertIn("X-Exec-Token", script)
+        self.assertIn("--accent", css)
+        self.assertNotIn("https://", html + script)
+
+    def test_workbench_is_in_health_logs_and_process_markers(self):
+        self.assertEqual(wbstack.bin_marker(self.cfg, "workbench"), "workbench-api")
+        self.assertIn("workbench", [name for name, _owner in wbstack.LOGS])
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "workbench.log").write_bytes(b"x" * 32)
+        summary = wbstack.log_summary(self.cfg)
+        self.assertTrue(any(item["name"] == "workbench.log" for item in summary["files"]))
+        services = wbstack.probe_services(self.cfg)
+        self.assertIn("workbench", services)
+        self.assertFalse(services["workbench"]["running"])
 
 
 class HelpTests(unittest.TestCase):

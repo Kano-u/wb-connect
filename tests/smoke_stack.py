@@ -30,6 +30,7 @@ REPO = Path(__file__).resolve().parent.parent
 PUBLIC_PORT = 39000
 WBEXEC_PORT = 39101
 EDGE_PORT = 39102
+WORKBENCH_PORT = 39103
 APP_PORT = 39080
 SANDBOX_HOST = "test.example"
 
@@ -688,6 +689,91 @@ def phase_c1_services(tmp, stack, request):
     manifest.write_text(json.dumps({"services": services}, indent=2), encoding="utf-8")
 
 
+def phase_c2_workbench(tmp, stack, request):
+    """C2: static workbench page and loopback JSON API through nginx."""
+    state = tmp / "state"
+    status_json = json.loads((state / "status.json").read_text(encoding="utf-8"))
+
+    status, headers, _ = request("/workbench")
+    expect(status == 302 and header_value(headers, "Location") == "/workbench/",
+           "workbench slash redirect wrong: %s %s" % (status, headers))
+
+    status, headers, data = request("/workbench/")
+    expect(status == 200 and "text/html" in (header_value(headers, "Content-Type") or "").lower(),
+           "workbench page not served as html: %s %s" % (status, headers))
+    expect(header_value(headers, "X-WB-Config") == status_json["config_hash"],
+           "workbench page must carry the config version header")
+    html = data.decode("utf-8")
+    for marker in ("服务入口", "当前状态", "异步任务", "任务日志", "文件上传与下载", "资源与网络诊断"):
+        expect(marker in html, "workbench page missing section %s" % marker)
+    expect("https://" not in html, "workbench page must not depend on external assets")
+
+    status, headers, data = request("/workbench/app.js")
+    expect(status == 200 and "javascript" in (header_value(headers, "Content-Type") or "").lower()
+           and b"/__jobs" in data and b"/workbench/api/diagnostics" in data,
+           "workbench script missing or not served: %s" % status)
+    status, headers, data = request("/workbench/style.css")
+    expect(status == 200 and "text/css" in (header_value(headers, "Content-Type") or "").lower()
+           and b"--accent" in data,
+           "workbench stylesheet missing or not served: %s" % status)
+
+    status, _, data = request("/workbench/api/services")
+    payload = json.loads(data)
+    expect(status == 200 and payload["ok"] is True
+           and payload["config_hash"] == status_json["config_hash"]
+           and any(item["name"] == "svc" for item in payload["services"]),
+           "workbench services API wrong: %s %s" % (status, payload))
+
+    status, _, data = request("/workbench/api/health")
+    health = json.loads(data)
+    expect(status == 200 and health["ok"] is True
+           and health["services"]["workbench"]["running"] is True
+           and health["services"]["workbench"]["health"] == "ok"
+           and health["config"]["hash_effective"] == status_json["config_hash"],
+           "workbench health API wrong: %s %s" % (status, health))
+    status, _, data = request("/workbench/api/config")
+    config = json.loads(data)
+    expect(status == 200 and config["ok"] is True
+           and config["hash_effective"] == status_json["config_hash"],
+           "workbench config API wrong: %s %s" % (status, config))
+
+    status, _, data = request("/workbench/api/diagnostics?network=0&timeout=0.5")
+    report = json.loads(data)
+    expect(status == 200 and "dns" not in report["checks"]
+           and report["checks"]["processes"]["workbench"]["running"] is True
+           and report["checks"]["cpu"]["status"] in ("ok", "fail", "skipped"),
+           "workbench diagnostics API wrong: %s %s" % (status, report.get("checks")))
+
+    status, _, data = request("/workbench/api/diagnostics?timeout=bad")
+    expect(status == 400 and json.loads(data)["ok"] is False and b"timeout" in data,
+           "workbench diagnostics must reject bad timeout: %s %s" % (status, data))
+    status, _, data = request("/workbench/api/unknown")
+    expect(status == 404 and json.loads(data)["ok"] is False,
+           "workbench unknown API path should return JSON 404: %s %s" % (status, data))
+
+    # The workbench process is managed like the other stack services.
+    statuses = stack("status").stdout
+    expect("workbench" in statuses and "health=ok" in statuses,
+           "workbench missing from wbstack status: %s" % statuses)
+    # Key workbench operations reuse the existing control-plane endpoints.
+    job_id = json.loads(request(
+        "/__jobs", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd": "printf c2-job"}).encode(),
+    )[2])["id"]
+    expect(wait_for(lambda: json.loads(request("/__jobs/" + job_id)[2]).get("status") == "succeeded"),
+           "job created from workbench flow did not succeed")
+    status, _, data = request("/__jobs/%s/logs" % job_id)
+    expect(status == 200 and data == b"c2-job", "workbench job log wrong: %r" % data)
+    target = tmp / "c2-upload.txt"
+    status, _, data = request(
+        "/__upload?path=%s" % target, "POST",
+        {"Content-Type": "application/octet-stream"}, b"c2-upload",
+    )
+    expect(status == 200 and target.read_bytes() == b"c2-upload", "workbench upload flow failed")
+    status, _, data = request("/__download?path=%s" % target)
+    expect(status == 200 and data == b"c2-upload", "workbench download flow failed")
+
+
 def main():
     if not shutil.which("nginx"):
         print("SKIP: nginx not installed", file=sys.stderr)
@@ -793,6 +879,8 @@ location /api/ {
             "WB_PORT=%d" % PUBLIC_PORT,
             "WB_CONTROL_BIND=127.0.0.1",
             "WB_CONTROL_PORT=%d" % WBEXEC_PORT,
+            "WB_WORKBENCH_BIND=127.0.0.1",
+            "WB_WORKBENCH_PORT=%d" % WORKBENCH_PORT,
             "EDGE_BIND=127.0.0.1",
             "EDGE_PORT=%d" % EDGE_PORT,
             "EDGE_HOOKS_FILE=%s" % hooks_file,
@@ -896,6 +984,7 @@ location /api/ {
         phase_b4_pack_artifacts(tmp, request)
         phase_b5_protocol(env, request)
         phase_c1_services(tmp, stack, request)
+        phase_c2_workbench(tmp, stack, request)
         phase_a_checks(tmp, routes, stack, request)
 
         print("SMOKE OK")

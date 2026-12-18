@@ -57,6 +57,10 @@ http {
         server @@EDGE_HOST@@:@@EDGE_PORT@@;
         keepalive 8;
     }
+    upstream workbench_upstream {
+        server @@WORKBENCH_HOST@@:@@WORKBENCH_PORT@@;
+        keepalive 4;
+    }
 
     server {
         listen @@WB_BIND@@:@@WB_PORT@@;
@@ -172,6 +176,34 @@ http {
             default_type application/javascript;
             add_header Cache-Control "no-store" always;
             add_header X-WB-Config "@@CONFIG_HASH@@" always;
+        }
+
+        # ------------------------------------------------------------------
+        # Browser workbench: static page served directly by nginx and a
+        # loopback JSON adapter (wbstack workbench-api) for stack state.
+        # ------------------------------------------------------------------
+        location = /workbench {
+            return 302 /workbench/;
+        }
+
+        location /workbench/api/ {
+            proxy_pass http://workbench_upstream/api/;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto @@PUBLIC_SCHEME@@;
+            add_header X-WB-Config "@@CONFIG_HASH@@" always;
+            proxy_read_timeout 70s;
+        }
+
+        location /workbench/ {
+            alias @@WORKBENCH_DIR@@/;
+            index index.html;
+            add_header Cache-Control "no-cache" always;
+            add_header X-WB-Config "@@CONFIG_HASH@@" always;
+            add_header X-Content-Type-Options nosniff always;
         }
 
         # Service-specific locations (routes.d and the service manifest).
