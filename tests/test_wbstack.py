@@ -69,6 +69,27 @@ class StackFixture(unittest.TestCase):
         return wbstack.build_config(self.cfg)
 
 
+class ConfigLoadingTests(StackFixture):
+    def test_config_file_values_win_over_inherited_env(self):
+        path = self.tmp / "precedence.env"
+        path.write_text("WB_BIND=0.0.0.0\nWB_PORT=3000\n", encoding="utf-8")
+        backup = {name: os.environ.get(name) for name in ("WB_BIND", "WB_PORT", "WB_DIAG_TIMEOUT")}
+        os.environ["WB_BIND"] = "127.0.0.1"
+        os.environ["WB_PORT"] = "3101"
+        os.environ["WB_DIAG_TIMEOUT"] = "9"
+        try:
+            cfg = wbstack.load_config(str(path))
+        finally:
+            for name, value in backup.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.assertEqual(cfg["WB_BIND"], "0.0.0.0")
+        self.assertEqual(cfg["WB_PORT"], "3000")
+        self.assertEqual(cfg["WB_DIAG_TIMEOUT"], "9")
+
+
 class RenderAndHashTests(StackFixture):
     def test_hash_is_stable_and_covers_routes(self):
         self.write_route("app.conf", "location /app/ { proxy_pass http://127.0.0.1:8080/; }\n")

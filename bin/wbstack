@@ -125,6 +125,7 @@ class ConfigError(Exception):
 
 def load_config(path):
     cfg = dict(DEFAULTS)
+    file_keys = set()
     if path:
         p = Path(path)
         if not p.exists():
@@ -143,8 +144,11 @@ def load_config(path):
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
             cfg[key] = value
+            file_keys.add(key)
+    # Explicit config file values win over inherited process environment (for
+    # example WB_BIND/WB_PORT inside a /__exec shell opened by wbexec).
     for key in list(cfg):
-        if key in os.environ:
+        if key not in file_keys and key in os.environ:
             cfg[key] = os.environ[key]
     if path:
         cfg["_CONFIG_PATH"] = str(Path(path).resolve())
