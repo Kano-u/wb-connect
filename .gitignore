@@ -1,3 +1,4 @@
 .state/
+.zcode/
 __pycache__/
 *.pyc
