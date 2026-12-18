@@ -95,7 +95,7 @@ python3 tests/smoke_stack.py
 | `POST /__jobs`、`POST /jobs` | JSON `{cmd, cwd?, timeout?, env?}` → 立即返回 `{ok, id, status: "queued"}` |
 | `GET /__jobs`、`GET /jobs` | `{ok, jobs, count}`，按创建时间倒序；不返回 `env` |
 | `GET /__jobs/<id>` | 任务详情（状态、退出码、起止时间、cwd、输出路径等）；不返回 `env` |
-| `GET /__jobs/<id>/logs` | `text/plain`，完整合并日志（stdout+stderr），支持 `HEAD`/Range |
+| `GET /__jobs/<id>/logs` | `text/plain`，完整合并日志（stdout+stderr），支持 `HEAD`/Range；`?follow=1` 切换为 SSE 实时日志 |
 | `POST /__jobs/<id>/cancel` | 取消 `queued` 或 `running` 任务；运行中会杀掉整个进程组并等待收尾 |
 | `GET /__jobs/<id>/artifacts` | 第一版固定返回 `{ok, id, artifacts: []}`（产物在阶段 B4 实现） |
 
@@ -109,6 +109,11 @@ python3 tests/smoke_stack.py
   不写入元数据，也不会出现在列表/详情响应中。
 - 服务重启后已完成任务的元数据和日志仍可读取；启动时发现遗留的 `queued`/`running` 任务会改为
   `unknown`（带 `finished_at` 与错误说明），不会假装恢复执行。正常关闭会取消排队任务并终止运行中任务的进程组。
+- `/__jobs/<id>/logs?follow=1` 返回 `text/event-stream`：默认从偏移 0 开始，按字节偏移增量读取 `output.log`，
+  每 100ms 检查新数据，空闲 15s 发送 SSE 注释心跳，单次写超时 30s。事件 `id` 是已发送到的字节偏移，
+  可用 `?offset=N` 或 `Last-Event-ID: N` 续读；任务结束时发完剩余日志后发送 `event: end`
+  （JSON 含 `status`、`exit_code`、`timed_out`、`offset`、`finished_at`）并关闭连接。已完成任务也走同一套文件回放。
+- 慢客户端或断开连接只影响该 SSE handler（写超时后退出），任务进程与日志文件不受影响；日志始终完整落盘。
 - 路径经 `filepath.Abs` 解析；相对路径基于 `Workdir`。当前**不做沙箱/jail 限制**（服务本身即远程 shell）。
 - `/__download` 用 `http.ServeContent` 流式发送并设置 `Content-Disposition`。
 - 上传在目标同目录创建临时文件，写完后 `rename` 原子替换；请求缺 `Content-Length` 或超限返回 4xx/413。

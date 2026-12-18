@@ -80,6 +80,7 @@ curl -sS "$BASE/__jobs" -H 'Content-Type: application/json' \
 
 curl -sS "$BASE/__jobs/<id>"           # 状态/退出码/起止时间/输出路径
 curl -sS "$BASE/__jobs/<id>/logs"      # 完整合并日志（stdout+stderr）
+curl -N  "$BASE/__jobs/<id>/logs?follow=1"  # SSE 实时日志（id=字节偏移）
 curl -sS "$BASE/__jobs"                # 任务列表（不暴露 env）
 curl -sS -X POST "$BASE/__jobs/<id>/cancel"  # 取消 queued/running，杀掉整个进程组
 ```
@@ -90,6 +91,9 @@ curl -sS -X POST "$BASE/__jobs/<id>/cancel"  # 取消 queued/running，杀掉整
 - 状态：`queued` / `running` / `succeeded` / `failed` / `timed_out` / `cancelled` / `unknown`。
   服务重启后已完成任务仍可读取；未完成任务启动时标记为 `unknown`，不会自动续跑。
 - 请求里的 `env` 只传给子进程，不写入元数据，也不在列表/详情接口返回。
+- 实时日志：`/__jobs/<id>/logs?follow=1` 返回 SSE（`text/event-stream`），事件 `id` 为已发送到的字节偏移；
+  重连时带 `?offset=N` 或请求头 `Last-Event-ID: N` 从文件续读。已完成任务同样从文件回放，任务终态发送
+  `event: end` 后关闭。客户端断开或读得慢不会停止任务，也不会丢日志。
 - 请求体参数校验复用 `/__exec`；`WB_EXEC_TOKEN` 同样保护 `/__jobs*`。
 
 ## 配置版本与运行状态

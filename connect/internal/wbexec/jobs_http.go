@@ -165,6 +165,10 @@ func (s *Server) handleJobCreate(r *http.Request) (jobMeta, error) {
 }
 
 func (s *Server) handleJobLogs(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method == http.MethodGet && followRequested(r) {
+		s.handleJobLogsFollow(w, r, id)
+		return
+	}
 	meta, ok := s.jobs.get(id)
 	if !ok {
 		s.sendJSON(w, r, http.StatusNotFound, map[string]any{"ok": false, "error": "job not found: " + id})

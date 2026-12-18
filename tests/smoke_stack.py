@@ -94,6 +94,99 @@ def wait_for(predicate, timeout=3.0):
     return False
 
 
+
+def read_sse_event(resp):
+    event, event_id, data_lines = "", "", []
+    while True:
+        raw = resp.readline()
+        if not raw:
+            if event or event_id or data_lines:
+                return {"event": event, "id": event_id, "data": "\n".join(data_lines)}
+            return None
+        text = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if text == "":
+            if event or event_id or data_lines:
+                return {"event": event, "id": event_id, "data": "\n".join(data_lines)}
+            continue
+        if text.startswith(":"):
+            continue
+        field, _, value = text.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "event":
+            event = value
+        elif field == "id":
+            event_id = value
+        elif field == "data":
+            data_lines.append(value)
+
+
+def phase_b2_jobs(request, sse_conn_class):
+    """B2: SSE live logs, resume offset and disconnect resilience via nginx."""
+    status, _, data = request(
+        "/__jobs", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd": "printf 'b2-start\n'; sleep 1.0; printf 'b2-end\n'"}).encode(),
+    )
+    expect(status == 200, "create B2 job failed: %s %s" % (status, data))
+    job_id = json.loads(data)["id"]
+
+    conn = sse_conn_class("127.0.0.1", PUBLIC_PORT, timeout=15)
+    started = time.monotonic()
+    conn.request("GET", "/__jobs/%s/logs?follow=1" % job_id)
+    resp = conn.getresponse()
+    expect(resp.status == 200, "SSE status=%s" % resp.status)
+    expect("text/event-stream" in (resp.getheader("Content-Type") or ""),
+           "SSE Content-Type wrong: %s" % resp.getheader("Content-Type"))
+    first = read_sse_event(resp)
+    expect(first and first["data"] == "b2-start\n" and first["id"] == "9",
+           "unexpected first SSE event: %s" % first)
+    expect(time.monotonic() - started < 0.8,
+           "first SSE chunk was buffered until job finished (%.2fs)" % (time.monotonic() - started))
+    second = read_sse_event(resp)
+    expect(second and second["data"] == "b2-end\n", "unexpected second SSE event: %s" % second)
+    end = read_sse_event(resp)
+    expect(end and end["event"] == "end", "missing SSE end event: %s" % end)
+    end_info = json.loads(end["data"])
+    expect(end_info["status"] == "succeeded" and end_info["exit_code"] == 0 and end_info["offset"] == 16,
+           "unexpected SSE end payload: %s" % end_info)
+    conn.close()
+
+    # Completed job replay/resume from offset.
+    status, _, data = request("/__jobs/%s/logs?follow=1&offset=9" % job_id)
+    expect(status == 200 and b"b2-start" not in data and b"b2-end" in data and b"event: end" in data,
+           "SSE offset resume failed: %s %r" % (status, data))
+
+    # Disconnect mid-stream: job keeps running, then reconnect with Last-Event-ID.
+    status, _, data = request(
+        "/__jobs", "POST", {"Content-Type": "application/json"},
+        json.dumps({"cmd": "printf 'b2-one\n'; sleep 0.6; printf 'b2-two\n'"}).encode(),
+    )
+    job2 = json.loads(data)["id"]
+    conn = sse_conn_class("127.0.0.1", PUBLIC_PORT, timeout=15)
+    conn.request("GET", "/__jobs/%s/logs?follow=1" % job2)
+    resp = conn.getresponse()
+    first = read_sse_event(resp)
+    expect(first and first["data"] == "b2-one\n", "unexpected disconnect test first event: %s" % first)
+    conn.close()
+    expect(wait_for(lambda: json.loads(request("/__jobs/" + job2)[2]).get("status") == "succeeded", timeout=5.0),
+           "job did not continue after SSE client disconnect")
+    status, _, data = request("/__jobs/%s/logs" % job2)
+    expect(status == 200 and data == b"b2-one\nb2-two\n",
+           "full log lost after disconnect: %r" % data)
+    conn = sse_conn_class("127.0.0.1", PUBLIC_PORT, timeout=15)
+    conn.request("GET", "/__jobs/%s/logs?follow=1" % job2, headers={"Last-Event-ID": first["id"]})
+    resp = conn.getresponse()
+    resumed = read_sse_event(resp)
+    expect(resumed and resumed["data"] == "b2-two\n",
+           "Last-Event-ID resume failed: %s" % resumed)
+    end = read_sse_event(resp)
+    expect(end and end["event"] == "end", "resume missing end event: %s" % end)
+    conn.close()
+
+    status, _, _ = request("/__jobs/%s/logs?follow=1&offset=bad" % job_id)
+    expect(status == 400, "invalid SSE offset should be 400: %s" % status)
+
+
 def phase_b1_jobs(tmp, request):
     """B1: async job API through nginx."""
     secret = "job-secret-value-913"
@@ -520,6 +613,7 @@ location /api/ {
         expect(status == 404 and json.loads(data)["ok"] is False, "unknown path should 404")
 
         phase_b1_jobs(tmp, request)
+        phase_b2_jobs(request, http.client.HTTPConnection)
         phase_a_checks(tmp, routes, stack, request)
 
         print("SMOKE OK")
