@@ -23,6 +23,7 @@ func capabilities() []string {
 		"pack",
 		"snapshot_export",
 		"job_artifacts",
+		"project_sync",
 	}
 }
 

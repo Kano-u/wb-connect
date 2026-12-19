@@ -8,7 +8,7 @@ WorkBuddy 云端沙箱的**通用网络接入层**：一个 nginx 数据面 + �
 ```text
 公网 :3000
   ▼ nginx（唯一公网端口，按配置渲染 routes.d）
-  ├─ 控制面 /__exec、/__jobs、/__upload、/__download、/__pack、/__capabilities、/healthz → Go wbexec :3101
+  ├─ 控制面 /__exec、/__jobs、/__upload、/__download、/__pack、/__export、/__sync、/__capabilities、/healthz → Go wbexec :3101
   ├─ /sw.js → 自销毁 Service Worker
   ├─ /_internal/<hook> → Go edge-helper :3102（cookie-login / json-header 钩子）
   ├─ /workbench/ → 静态工作台页面（nginx 直接提供 edge/workbench/）
@@ -21,7 +21,7 @@ WorkBuddy 云端沙箱的**通用网络接入层**：一个 nginx 数据面 + �
 | `bin/wbstack` | 渲染 nginx 配置 + 路由片段、启动/看护 nginx/wbexec/edge-helper/workbench-api、热加载、日志轮转与诊断 |
 | `connect/` | Go 模块 `connect`：`cmd/wbexec`、`cmd/edge-helper`、`internal/wbexec`、`internal/edge`、`internal/logfile` |
 | `edge/` | `nginx.conf.tmpl`、`sw.js` 模板、`workbench/` 静态工作台页面 |
-| `client/wbexec.py` | 控制接口本地客户端（执行/上传/下载；异步任务直接调用 `/__jobs`） |
+| `client/wbexec.py` | 控制接口本地客户端（执行/上传/下载/导出/同步；异步任务直接调用 `/__jobs`） |
 | `scripts/build-go.sh` | 构建 Go 二进制到 `connect/bin/` |
 | `scripts/bootstrap.sh` | 通用首次部署：安装 nginx、写配置、构建、启动 |
 | `tests/smoke_stack.py` | WSL/Linux 冒烟测试（真实起 nginx + 双 Go 服务） |
@@ -153,8 +153,28 @@ sha256sum -c .wb-export/SHA256SUMS
 - 归档顶层使用各源 basename；包内固定包含 `.wb-export/manifest.json`（schema 1、源列表、汇总、逐项类型/大小/SHA-256/权限/mtime）和 `.wb-export/SHA256SUMS`（覆盖所有普通文件，兼容 `sha256sum -c`）。
 - 归档旁生成 `<archive>.manifest.json`（附加归档 `name`/`size`/`sha256`）与 `<archive>.sha256`（校验归档自身）。省略 `output` 时写入 `WB_PACKS_DIR`；目标或 sidecar 已存在返回 `409`，不覆盖。
 - 不跟随目录内符号链接（按链接归档并记录 `link_target`），跳过特殊文件并记入 `skipped`；`WB_SNAPSHOT_TIMEOUT`（默认 600 秒）限制单次导出，超时返回 `504`，取消/失败清理临时文件与半成品。
-- 导出只在沙箱本地生成文件，不自动上传到任何远端；增量/加密或远端同步需求出现时再评估 `restic`/`rclone`。
+- 导出只在沙箱本地生成文件，不自动上传到任何远端；需要远端同步用 D2 的 `/__sync`。
   导出大目录时可加 `--timeout 600`；客户端 HTTP 超时随 `--timeout` 增加，服务端另有 `WB_SNAPSHOT_TIMEOUT` 限制。
+
+## 项目同步（D2）
+
+```bash
+# 把沙箱项目推到本地/挂载目录（默认不删除目标多余文件，先写暂存目录再原子替换）
+python client/wbexec.py --url "$LINK" --sync /workspace/project --sync-to /mnt/nas/project
+
+# 通过 rclone 推送到已配置的远端，或 s3:// 地址（认证由适配层生成临时 rclone 配置）
+python client/wbexec.py --url "$LINK" --sync /workspace/project --sync-to myremote:project
+python client/wbexec.py --url "$LINK" --sync /workspace/project --sync-to s3://bucket/project   --sync-exclude node_modules --sync-exclude '*.log'
+
+# 从远端拉回项目；加 --sync-delete 使目标成为远端精确镜像，--sync-dry-run 只查看计划
+python client/wbexec.py --url "$LINK" --sync /workspace/project --sync-from user@host:/srv/project   --sync-ssh-key ~/.ssh/id_ed25519 --sync-delete --sync-dry-run
+```
+
+- `POST /__sync`（别名 `/sync`）接受 JSON `{path, remote, direction?, tool?, delete?, dry_run?, exclude?, config?, ssh_key?, ssh_port?, auth?}`，只同步单个项目目录（`push` 默认沙箱 → 远端，`pull` 远端 → 沙箱）；`path` 默认基于 `WB_WORKDIR`。
+- 不自己实现同步协议：底层调用系统 `rsync` 或 `rclone`（未安装返回 `501` 并提示）。缓存参数、进度与错误均做有界截断，返回结构化同步摘要 `{tool, direction, path, remote, delete, dry_run, summary:{files, created, deleted, transferred_files, total_bytes, transferred_bytes, literal_bytes, ...}, output, duration_ms}`。
+- 远端地址适配：本地路径/绝对路径（rsync）、`user@host:path`/`ssh://user@host:port/path`（rsync over ssh，`BatchMode=yes`，`ssh_key`/`ssh_port`）、`host::module` 与 `rsync://`（认证用 `auth.password` → `RSYNC_PASSWORD`，不在 argv 中出现）、rclone 配置远端 `name:path`（可用 `--sync-config` 或 `WB_SYNC_RCLONE_CONFIG`）、`s3://bucket/prefix`、`gs://bucket/prefix`、`sftp://user@host:port/path`（URL 地址会生成 0600 临时 rclone 配置并自动清理，支持 `auth` 字段）。
+- 失败不会破坏目标目录：`pull` 以及目标是沙箱本地路径的 `push` 先在目标同父目录的 `.wbsync-stage-*` 暂存（默认先复制目标现有内容以保留本地独有文件），成功后原子替换并对旧目录回滚保护；任意失败/超时/取消都会清理暂存目录。直接写远端时使用 rsync `--delay-updates`（配 `--delete-delay`）和 rclone 临时文件替换，默认不删除目标多余文件，`delete: true` 才镜像删除。
+- `WB_SYNC_TIMEOUT`（默认 600 秒）限制单次同步，超时返回 `504`，客户端断开返回 `408`；`auth` 中的密码/密钥与 URL 凭证不会出现在响应或输出中。大目录同步可加 `--timeout 600`（客户端 HTTP 超时随 `--timeout` 增加，服务端另有 `WB_SYNC_TIMEOUT` 限制）。
 
 ## 服务清单（schema 2）
 

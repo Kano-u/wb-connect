@@ -4,7 +4,7 @@
 
 | 命令 | 作用 | 默认监听 |
 | --- | --- | --- |
-| `cmd/wbexec` | 通用控制面：`/__exec`、`/__jobs`、`/__upload`、`/__download`、`/__pack`、`/__export`、`/__capabilities`、`/healthz`、状态 JSON | `WB_BIND:WB_PORT`（wbstack 下为 `127.0.0.1:3101`） |
+| `cmd/wbexec` | 通用控制面：`/__exec`、`/__jobs`、`/__upload`、`/__download`、`/__pack`、`/__export`、`/__sync`、`/__capabilities`、`/healthz`、状态 JSON | `WB_BIND:WB_PORT`（wbstack 下为 `127.0.0.1:3101`） |
 | `cmd/edge-helper` | nginx `auth_request` 内部 helper：按 `EDGE_HOOKS_FILE` 执行可配置钩子 | `EDGE_BIND:EDGE_PORT`（默认 `127.0.0.1:3102`） |
 
 两者都**不代理业务流量**；业务路由由应用仓库以 `ROUTES_DIR/*.conf` 提供，由 nginx 直接转发到上游。
@@ -84,6 +84,8 @@ python3 tests/smoke_stack.py
 | `WB_ARTIFACT_RETENTION` | `20` | 保留任务产物目录（`<job>/artifacts/`）的最近任务数；更旧任务的产物清理但日志保留 |
 | `WB_PACKS_DIR` | `$WB_STATE_DIR/packs`（即 `JobsDir` 同级 `packs`） | `/__pack` 与 `/__export` 未指定 `output` 时的默认输出目录 |
 | `WB_SNAPSHOT_TIMEOUT` | `600` | 单次 `/__export` 超时（秒），超时返回 `504` 并清理临时文件 |
+| `WB_SYNC_TIMEOUT` | `600` | 单次 `/__sync` 超时（秒），超时返回 `504` 并清理暂存目录 |
+| `WB_SYNC_RCLONE_CONFIG` | 空 | 可选；rclone 配置文件默认路径（请求 `config` 可覆盖；URL scheme 生成的临时配置优先） |
 | `WB_EXEC_TOKEN` | 空 | 非空时要求 `X-Exec-Token` 请求头（同样适用于 `/__jobs*`） |
 | `WB_LOG_FILE` | 空 | 非空时日志追加写入该文件（wbstack 设为 `<state>/wbexec.log`），收到 `SIGUSR1` 后重开（日志轮转） |
 
@@ -98,6 +100,7 @@ python3 tests/smoke_stack.py
 | `GET /__download`、`GET /download` | `?path=<remote>`，流式返回文件；支持 `HEAD`、`Range`（206/416） |
 | `POST /__pack`、`POST /pack` | JSON `{path, format?, output?}` 调用系统 `tar`/`gzip`/`zstd` 打包目录或文件；临时文件 + 原子替换，返回 `size`/`sha256` |
 | `POST /__export`、`POST /export` | JSON `{paths: [...], format?, output?}` 显式导出目录/文件；归档内嵌清单与逐文件校验和，生成 `.manifest.json` / `.sha256` sidecar |
+| `POST /__sync`、`POST /sync` | JSON `{path, remote, direction?, tool?, delete?, dry_run?, exclude?, config?, ssh_key?, ssh_port?, auth?}` 用系统 `rsync`/`rclone` 同步单个项目目录，返回结构化摘要 |
 | `POST /__jobs`、`POST /jobs` | JSON `{cmd?, cmd_gzip_base64?, cwd?, timeout?, env?, artifacts?}` → 立即返回 `{ok, id, status: "queued"}` |
 | `GET /__jobs`、`GET /jobs` | `{ok, jobs, count}`，按创建时间倒序；不返回 `env` |
 | `GET /__jobs/<id>` | 任务详情（状态、退出码、起止时间、cwd、输出路径、`artifacts`、`artifact_errors` 等）；不返回 `env` |
@@ -134,6 +137,13 @@ python3 tests/smoke_stack.py
   汇总与条目（类型/大小/哈希/权限/mtime/link_target），`.wb-export/SHA256SUMS` 供本地 `sha256sum -c`。
   归档旁原子写入 `<archive>.manifest.json`（含归档自身 `name`/`size`/`sha256`）与 `<archive>.sha256`；
   输出或 sidecar 已存在返回 `409`，失败/取消/超时（`WB_SNAPSHOT_TIMEOUT`，默认 600s，超时 `504`）清理临时文件。
+- `/__sync` 只处理单个项目目录；底层调用系统 `rsync` 或 `rclone`（缺失返回 `501`），默认不删除目标多余文件，
+  `delete: true` 才镜像删除。`pull` 及目标是本地路径的 `push` 先写入目标同父目录的 `.wbsync-stage-*`（默认先复制
+  目标现有内容），成功后再原子替换并回滚保护，失败/超时/取消清理暂存目录；直接写远端使用 rsync
+  `--delay-updates`/`--delete-delay`。地址适配支持本地路径、`user@host:path`/`ssh://`（`BatchMode=yes`、
+  `ssh_key`/`ssh_port`）、`host::module`/`rsync://`（`auth.password` → `RSYNC_PASSWORD`）、rclone `name:path`
+  （`config`/`WB_SYNC_RCLONE_CONFIG`）、`s3://`/`gs://`/`sftp://`（生成 0600 临时 rclone 配置并清理）；响应与输出
+  会脱敏密码/密钥/URL 凭证。摘要解析 rsync `--stats` 与 rclone stats 行。
 - 日志默认写 `stderr`；`WB_LOG_FILE` 非空（wbstack 启动时设置）时追加写入该文件，收到 `SIGUSR1` 后重开文件
   （`internal/logfile`）。wbstack 按 rename 轮转后发送该信号，进程重启后继续写当前日志。
 

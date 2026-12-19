@@ -101,6 +101,8 @@ DEFAULTS = {
     "WB_ARTIFACT_RETENTION": "20",
     "WB_PACKS_DIR": "",
     "WB_SNAPSHOT_TIMEOUT": "600",
+    "WB_SYNC_TIMEOUT": "600",
+    "WB_SYNC_RCLONE_CONFIG": "",
     "WBEXEC_BIN": str(WBEXEC_BIN),
     "EDGE_HELPER_BIN": str(EDGE_BIN),
     "NGINX_BIN": "nginx",
@@ -658,6 +660,7 @@ RESERVED_PUBLIC_PATHS = (
     "/healthz", "/sw.js", "/workbench", "/_internal",
     "/__status", "/__exec", "/exec", "/__capabilities", "/capabilities",
     "/__pack", "/pack", "/__export", "/export",
+    "/__sync", "/sync",
     "/__upload", "/upload", "/__download", "/download",
     "/__jobs", "/jobs",
 )
@@ -1478,7 +1481,7 @@ def start_wbexec(cfg):
         "WB_STATE_DIR": str(state_dir(cfg)),
         "WB_LOG_FILE": str(log_path),
     }
-    for key in ("WB_SHELL", "WB_EXEC_TOKEN", "WB_MAX_BODY", "WB_MAX_UPLOAD", "WB_TIMEOUT", "WB_PACKS_DIR", "WB_SNAPSHOT_TIMEOUT"):
+    for key in ("WB_SHELL", "WB_EXEC_TOKEN", "WB_MAX_BODY", "WB_MAX_UPLOAD", "WB_TIMEOUT", "WB_PACKS_DIR", "WB_SNAPSHOT_TIMEOUT", "WB_SYNC_TIMEOUT", "WB_SYNC_RCLONE_CONFIG"):
         if cfg.get(key):
             env[key] = cfg[key]
     binary = go_bin(cfg, "WBEXEC_BIN", WBEXEC_BIN)

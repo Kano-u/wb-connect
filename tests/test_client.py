@@ -117,6 +117,23 @@ class MockHandler(BaseHTTPRequestHandler):
                 return
             self._json(200, server.export_response)
             return
+        if parsed_path in ("/__sync", "/sync"):
+            raw = self.rfile.read(length)
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                self._json(400, {"ok": False, "error": "invalid json"})
+                return
+            server.last_payload = payload
+            if server.sync_error:
+                status, message = server.sync_error
+                self._json(status, {"ok": False, "error": message})
+                return
+            if not server.sync_response:
+                self._json(500, {"ok": False, "error": "no sync configured"})
+                return
+            self._json(200, server.sync_response)
+            return
         if self.path.startswith("/__upload"):
             digest = hashlib.sha256()
             remaining = length
@@ -208,6 +225,8 @@ class ClientTests(unittest.TestCase):
         self.server.interrupt_download = False
         self.server.export_response = None
         self.server.export_error = None
+        self.server.sync_response = None
+        self.server.sync_error = None
         self.server.capture_upload = True
         self.server.upload_data = b""
         self.server.upload_sha_header = None
@@ -432,6 +451,146 @@ class ClientTests(unittest.TestCase):
         result = self.run_client(["--format", "tar.zst", "--", "true"])
         self.assertEqual(result.returncode, 2)
         self.assertIn("--format requires --export", result.stderr)
+
+    def test_sync_push_payload_and_json(self):
+        response = {
+            "ok": True,
+            "tool": "rsync",
+            "direction": "push",
+            "path": "/workspace/proj",
+            "remote": "alice@example.com:/srv/proj",
+            "delete": True,
+            "dry_run": False,
+            "summary": {
+                "files": 4,
+                "created": 2,
+                "deleted": 1,
+                "transferred_files": 2,
+                "total_bytes": 2048,
+                "transferred_bytes": 512,
+                "literal_bytes": 512,
+            },
+            "duration_ms": 12,
+        }
+        self.server.sync_response = response
+        result = self.run_client([
+            "--sync", "/workspace/proj",
+            "--sync-to", "alice@example.com:/srv/proj",
+            "--sync-tool", "rsync",
+            "--sync-delete",
+            "--sync-exclude", "node_modules",
+            "--sync-exclude", "*.log",
+            "--sync-config", "rclone.conf",
+            "--sync-ssh-key", "id_ed25519",
+            "--sync-ssh-port", "2222",
+            "--json",
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.last_payload, {
+            "path": "/workspace/proj",
+            "remote": "alice@example.com:/srv/proj",
+            "direction": "push",
+            "tool": "rsync",
+            "delete": True,
+            "exclude": ["node_modules", "*.log"],
+            "config": "rclone.conf",
+            "ssh_key": "id_ed25519",
+            "ssh_port": 2222,
+        })
+        self.assertEqual(json.loads(result.stdout), response)
+
+    def test_sync_pull_human_summary_and_dry_run(self):
+        self.server.sync_response = {
+            "ok": True,
+            "tool": "rclone",
+            "direction": "pull",
+            "path": "/workspace/proj",
+            "remote": "s3:bucket/proj",
+            "delete": False,
+            "dry_run": True,
+            "summary": {
+                "files": 4,
+                "created": 1,
+                "deleted": 1,
+                "transferred_files": 2,
+                "total_bytes": 2000,
+                "transferred_bytes": 500,
+            },
+            "duration_ms": 5,
+        }
+        result = self.run_client([
+            "--sync", "/workspace/proj",
+            "--sync-from", "s3:bucket/proj",
+            "--sync-dry-run",
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.last_payload, {
+            "path": "/workspace/proj",
+            "remote": "s3:bucket/proj",
+            "direction": "pull",
+            "dry_run": True,
+        })
+        self.assertIn("sync dry-run pull (rclone): /workspace/proj -> s3:bucket/proj", result.stdout)
+        self.assertIn("summary:", result.stdout)
+        self.assertIn("4 files", result.stdout)
+        self.assertIn("2 transferred", result.stdout)
+        self.assertIn("1 deleted", result.stdout)
+        self.assertIn("500 bytes transferred", result.stdout)
+        self.assertIn("2000 bytes total", result.stdout)
+
+    def test_sync_error_and_argument_validation(self):
+        self.server.sync_error = (500, "sync failed (exit 23): boom")
+        result = self.run_client([
+            "--sync", "/workspace/proj", "--sync-to", "host:/srv/proj",
+        ])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("HTTP 500: sync failed (exit 23): boom", result.stderr)
+
+        self.server.sync_error = None
+        self.server.sync_response = {"ok": False, "error": "unexpected"}
+        result = self.run_client([
+            "--sync", "/workspace/proj", "--sync-to", "host:/srv/proj",
+        ])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected", result.stderr)
+
+        self.server.sync_response = None
+        result = self.run_client(["--sync", "/workspace/proj"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--sync requires --sync-to or --sync-from", result.stderr)
+        result = self.run_client(["--sync-to", "host:/srv/proj"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--sync-to/--sync-from require --sync", result.stderr)
+        result = self.run_client([
+            "--sync", "/workspace/proj",
+            "--sync-to", "host:/srv/proj",
+            "--sync-from", "host:/other",
+        ])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--sync-to and --sync-from cannot be combined", result.stderr)
+        result = self.run_client(["--sync-tool", "rsync", "--", "true"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--sync-* options require --sync", result.stderr)
+        result = self.run_client([
+            "--sync", "/workspace/proj", "--sync-to", "host:/srv/proj", "--", "true",
+        ])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("a command cannot be combined with --sync", result.stderr)
+        result = self.run_client([
+            "--sync", "/workspace/proj", "--sync-to", "host:/srv/proj", "--remote", "x",
+        ])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--remote cannot be combined with --sync", result.stderr)
+        result = self.run_client([
+            "--sync", "/workspace/proj", "--sync-to", "host:/srv/proj", "--export", "a",
+        ])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--sync cannot be combined with --export", result.stderr)
+        result = self.run_client([
+            "--sync", "/workspace/proj", "--sync-to", "host:/srv/proj", "--sync-ssh-port", "0",
+        ])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--sync-ssh-port", result.stderr)
 
 
 if __name__ == "__main__":

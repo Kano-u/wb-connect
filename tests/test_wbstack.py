@@ -91,7 +91,11 @@ class ConfigLoadingTests(StackFixture):
 
     def test_snapshot_timeout_default_and_wbexec_passthrough(self):
         self.assertEqual(self.cfg["WB_SNAPSHOT_TIMEOUT"], "600")
+        self.assertEqual(self.cfg["WB_SYNC_TIMEOUT"], "600")
+        self.assertEqual(self.cfg["WB_SYNC_RCLONE_CONFIG"], "")
         self.cfg["WB_SNAPSHOT_TIMEOUT"] = "123"
+        self.cfg["WB_SYNC_TIMEOUT"] = "321"
+        self.cfg["WB_SYNC_RCLONE_CONFIG"] = "/etc/wbsync/rclone.conf"
         captured = {}
         original_start = wbstack.start_service
         original_go_bin = wbstack.go_bin
@@ -110,6 +114,8 @@ class ConfigLoadingTests(StackFixture):
             wbstack.go_bin = original_go_bin
         self.assertEqual(captured["name"], "wbexec")
         self.assertEqual(captured["env"]["WB_SNAPSHOT_TIMEOUT"], "123")
+        self.assertEqual(captured["env"]["WB_SYNC_TIMEOUT"], "321")
+        self.assertEqual(captured["env"]["WB_SYNC_RCLONE_CONFIG"], "/etc/wbsync/rclone.conf")
 
 
 class RenderAndHashTests(StackFixture):
@@ -630,7 +636,7 @@ class ServiceManifestTests(StackFixture):
         self.write_manifest([
             {"name": "root", "public_paths": ["/"], "upstream": "127.0.0.1:8001",
              "route": {"mode": "generated"}},
-            {"name": "ctl", "public_paths": ["/healthz", "/workbench/x", "/_internal/a", "/__exec", "/__export"],
+            {"name": "ctl", "public_paths": ["/healthz", "/workbench/x", "/_internal/a", "/__exec", "/__export", "/__sync", "/sync"],
              "upstream": "127.0.0.1:8002", "route": {"mode": "manual"}},
         ])
         with self.assertRaises(wbstack.ConfigError) as ctx:
@@ -643,6 +649,8 @@ class ServiceManifestTests(StackFixture):
         self.assertIn("/_internal/a", message)
         self.assertIn("/__exec", message)
         self.assertIn("/__export", message)
+        self.assertIn("/__sync", message)
+        self.assertIn("/sync", message)
 
     def test_manifest_schema_1_is_rejected_with_migration_hint(self):
         path = self.tmp / "services.json"

@@ -65,6 +65,9 @@ func NewServer(cfg Config, logger *slog.Logger) (*Server, error) {
 	if cfg.SnapshotTimeout <= 0 {
 		cfg.SnapshotTimeout = defaultExportTimeout
 	}
+	if cfg.SyncTimeout <= 0 {
+		cfg.SyncTimeout = defaultSyncTimeout
+	}
 	if cfg.JobsDir == "" {
 		if stateDir := strings.TrimSpace(os.Getenv("WB_STATE_DIR")); stateDir != "" {
 			cfg.JobsDir = filepath.Join(stateDir, "jobs")
@@ -184,6 +187,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 				"jobs":              "/__jobs",
 				"pack":              "/__pack",
 				"export":            "/__export",
+				"sync":              "/__sync",
 				"capabilities":      "/__capabilities",
 				"health":            "/healthz",
 				"protocol_version":  ProtocolVersion,
@@ -250,6 +254,13 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			s.sendJSON(w, r, http.StatusOK, result)
 		case "/__export", "/export":
 			result, err := s.handleExport(r)
+			if err != nil {
+				s.handleError(w, r, err)
+				return
+			}
+			s.sendJSON(w, r, http.StatusOK, result)
+		case "/__sync", "/sync":
+			result, err := s.handleSync(r)
 			if err != nil {
 				s.handleError(w, r, err)
 				return

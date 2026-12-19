@@ -36,6 +36,8 @@ type Config struct {
 	ArtifactRetention int
 	PacksDir          string
 	SnapshotTimeout   time.Duration
+	SyncTimeout       time.Duration
+	SyncRcloneConfig  string
 }
 
 // ListenAddr returns the host:port for http.Server.
@@ -63,6 +65,8 @@ func LoadConfig() Config {
 		ArtifactRetention: envInt("WB_ARTIFACT_RETENTION", 20),
 		PacksDir:          envString("WB_PACKS_DIR", ""),
 		SnapshotTimeout:   time.Duration(envFloat("WB_SNAPSHOT_TIMEOUT", 600) * float64(time.Second)),
+		SyncTimeout:       time.Duration(envFloat("WB_SYNC_TIMEOUT", 600) * float64(time.Second)),
+		SyncRcloneConfig:  envString("WB_SYNC_RCLONE_CONFIG", ""),
 	}
 	if cfg.Workdir == "" {
 		if fi, err := os.Stat("/workspace"); err == nil && fi.IsDir() {

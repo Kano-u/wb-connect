@@ -26,6 +26,7 @@ nginx（唯一公网端口，数据面）
   ├─ /__download /download      → 127.0.0.1:3101  wbexec 下载（Range）
   ├─ /__pack /pack              → 127.0.0.1:3101  wbexec 目录打包
   ├─ /__export /export          → 127.0.0.1:3101  wbexec 显式目录导出（清单+校验和）
+  ├─ /__sync /sync              → 127.0.0.1:3101  wbexec 项目目录同步（rsync/rclone）
   ├─ /__capabilities            → 127.0.0.1:3101  wbexec 协议能力探测
   ├─ /healthz                   → 127.0.0.1:3101  wbexec 健康检查
   ├─ /sw.js                     → 自销毁 Service Worker（防根作用域 SW 劫持）
@@ -180,6 +181,26 @@ JSON 文件，结构为 `{"hooks": {"/_internal/...": {...}}}`。内置两种通
   管道压缩。`WB_SNAPSHOT_TIMEOUT`（默认 600 秒）控制超时，取消/失败清理临时文件；不自动上传远端。
 - 客户端 `client/wbexec.py --export <remote>... [--format ...] [--output <local>]` 调用该接口并下载归档及
   两个 sidecar；保留原有 `--upload`/`--download`/命令执行行为。
+
+### 4.3.2 项目同步（D2）
+
+- `POST /__sync`（别名 `/sync`）JSON `{path, remote, direction?, tool?, delete?, dry_run?, exclude?, config?, ssh_key?, ssh_port?, auth?}`；
+  只同步单个项目目录，`direction` 默认 `push`（沙箱 → 远端），`pull` 为远端 → 沙箱，`path` 基于 `WB_WORKDIR`。
+- 不实现同步协议：调用系统 `rsync`（默认）或 `rclone`（`tool` 可显式指定），缺失返回 `501`。地址适配：本地路径、
+  `user@host:path`/`ssh://`（rsync over ssh，`BatchMode=yes`，`ssh_key`/`ssh_port`）、`host::module` 与 `rsync://`
+  （`auth.password` 通过 `RSYNC_PASSWORD` 传入）、rclone `name:path`（`config` 或 `WB_SYNC_RCLONE_CONFIG`）、
+  `s3://`/`gs://`/`sftp://`（生成 0600 临时 rclone 配置，用后清理，支持 `auth` 字段）。输出与响应脱敏
+  URL 凭证和密码/密钥字段。
+- 安全：默认不删除目标多余文件，`delete: true` 才镜像删除。`pull` 与本地目标 `push` 先写入同父目录
+  `.wbsync-stage-*`（不删除时先复制目标现有内容），成功后再原子替换（旧目录短暂备份，替换失败回滚）；
+  失败/超时/取消/清理暂存目录，目标目录保持原样。直接写远端时使用 rsync `--delay-updates`/
+  `--delete-delay` 或 rclone 临时文件替换。`WB_SYNC_TIMEOUT`（默认 600 秒）限制单次同步，超时 `504`，取消 `408`。
+- 返回结构化摘要：`{ok, tool, direction, path, remote, delete, dry_run, summary:{files, created, deleted,
+  transferred_files, total_bytes, transferred_bytes, literal_bytes, speedup?, checks?}, output, duration_ms}`，
+  解析 rsync `--stats` 与 rclone stats 行；`output` 为有界尾部日志。
+- 客户端：`client/wbexec.py --sync <remote_path> --sync-to <target>` 或 `--sync-from <target>`，可选
+  `--sync-tool`、`--sync-delete`、`--sync-dry-run`、`--sync-exclude`、`--sync-config`、`--sync-ssh-key`、
+  `--sync-ssh-port`、`--json`。
 
 ### 4.4 压缩命令协议（B5）
 

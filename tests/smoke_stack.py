@@ -564,6 +564,85 @@ def phase_d1_export(tmp, request):
     expect(status == 404, "missing export source should be 404: %s %s" % (status, data))
 
 
+def phase_d2_sync(tmp, request):
+    """D2: project sync with rsync, safe pull swap, delete/dry-run and summary."""
+    if not shutil.which("rsync"):
+        print("SKIP: rsync not available; D2 project sync not exercised")
+        return
+    proj = tmp / "sync-proj"
+    remote = tmp / "sync-remote"
+    (proj / "sub").mkdir(parents=True, exist_ok=True)
+    remote.mkdir(parents=True, exist_ok=True)
+    (proj / "a.txt").write_text("alpha", encoding="utf-8")
+    (proj / "sub" / "b.txt").write_text("beta", encoding="utf-8")
+    (proj / "local.txt").write_text("local-only", encoding="utf-8")
+    (remote / "remote.txt").write_text("remote-only", encoding="utf-8")
+
+    status, _, data = request(
+        "/__sync", "POST", {"Content-Type": "application/json"},
+        json.dumps({"path": str(proj), "remote": str(remote), "direction": "push"}).encode(),
+    )
+    expect(status == 200, "sync push failed: %s %s" % (status, data))
+    result = json.loads(data)
+    expect(result["ok"] and result["tool"] == "rsync" and result["direction"] == "push" and
+           result["summary"].get("transferred_files") == 3,
+           "sync push result wrong: %s" % result)
+    expect((remote / "a.txt").read_text(encoding="utf-8") == "alpha" and
+           (remote / "sub" / "b.txt").read_text(encoding="utf-8") == "beta",
+           "sync push did not copy files")
+
+    (remote / "a.txt").write_text("alpha-remote", encoding="utf-8")
+    (remote / "new.txt").write_text("new", encoding="utf-8")
+    (remote / "local.txt").unlink()
+    status, _, data = request(
+        "/__sync", "POST", {"Content-Type": "application/json"},
+        json.dumps({"path": str(proj), "remote": str(remote), "direction": "pull"}).encode(),
+    )
+    expect(status == 200, "sync pull failed: %s %s" % (status, data))
+    expect((proj / "a.txt").read_text(encoding="utf-8") == "alpha-remote" and
+           (proj / "new.txt").read_text(encoding="utf-8") == "new" and
+           (proj / "local.txt").read_text(encoding="utf-8") == "local-only" and
+           (proj / "remote.txt").read_text(encoding="utf-8") == "remote-only",
+           "sync pull merge wrong")
+
+    (remote / "remote.txt").unlink()
+    status, _, data = request(
+        "/__sync", "POST", {"Content-Type": "application/json"},
+        json.dumps({"path": str(proj), "remote": str(remote), "direction": "pull", "delete": True}).encode(),
+    )
+    expect(status == 200, "sync pull delete failed: %s %s" % (status, data))
+    expect(not (proj / "local.txt").exists() and not (proj / "remote.txt").exists(),
+           "sync pull delete should remove local-only files")
+
+    (remote / "dry.txt").write_text("dry", encoding="utf-8")
+    status, _, data = request(
+        "/__sync", "POST", {"Content-Type": "application/json"},
+        json.dumps({"path": str(proj), "remote": str(remote), "direction": "pull",
+                    "dry_run": True, "exclude": ["*.log"]}).encode(),
+    )
+    expect(status == 200, "sync dry-run failed: %s %s" % (status, data))
+    expect(not (proj / "dry.txt").exists(), "sync dry-run must not modify the project")
+    expect("dry.txt" in json.loads(data).get("output", ""), "sync dry-run output missing plan")
+
+    status, _, data = request(
+        "/__sync", "POST", {"Content-Type": "application/json"},
+        json.dumps({"path": str(proj), "remote": str(tmp / "missing-remote"), "direction": "pull"}).encode(),
+    )
+    expect(status == 404 and (proj / "a.txt").exists(),
+           "missing sync remote should be 404 and keep project: %s %s" % (status, data))
+    status, _, data = request(
+        "/__sync", "POST", {"Content-Type": "application/json"},
+        json.dumps({"path": str(proj), "remote": ""}).encode(),
+    )
+    expect(status == 400, "empty sync remote should be 400: %s %s" % (status, data))
+    expect(not list(tmp.glob(".wbsync-*")), "sync left temporary staging directories behind")
+
+    status, _, data = request("/__capabilities")
+    caps = json.loads(data)
+    expect(status == 200 and "project_sync" in caps.get("capabilities", []),
+           "project_sync capability missing: %s %s" % (status, data))
+
+
 def phase_a_checks(tmp, routes, stack, request):
     """Phase A: config versions, reload, route lint, log rotation and diagnostics."""
     state = tmp / "state"
@@ -1117,6 +1196,7 @@ location /api/ {
         phase_c1_services(tmp, stack, request)
         phase_c2_workbench(tmp, stack, request)
         phase_d1_export(tmp, request)
+        phase_d2_sync(tmp, request)
         phase_a_checks(tmp, routes, stack, request)
 
         print("SMOKE OK")

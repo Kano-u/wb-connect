@@ -263,6 +263,61 @@ def main(argv=None):
         help="archive format for --export: tar.zst, tar.gz or tar (server default: tar.gz)",
     )
     parser.add_argument(
+        "--sync",
+        metavar="REMOTE_PATH",
+        help="sync a remote project directory (sandbox path); requires --sync-to or --sync-from",
+    )
+    parser.add_argument(
+        "--sync-to",
+        metavar="TARGET",
+        help="push --sync directory to a remote address (local path, user@host:path, rsync://, ssh://, rclone remote:path, s3://, gs://, sftp://)",
+    )
+    parser.add_argument(
+        "--sync-from",
+        metavar="TARGET",
+        help="pull from a remote address into the --sync directory",
+    )
+    parser.add_argument(
+        "--sync-tool",
+        choices=("auto", "rsync", "rclone"),
+        default=None,
+        help="sync backend (default: auto from the remote address)",
+    )
+    parser.add_argument(
+        "--sync-delete",
+        action="store_true",
+        help="delete destination files missing from the source (default: keep them)",
+    )
+    parser.add_argument(
+        "--sync-dry-run",
+        action="store_true",
+        help="report what would change without modifying files",
+    )
+    parser.add_argument(
+        "--sync-exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="exclude pattern for sync (repeatable)",
+    )
+    parser.add_argument(
+        "--sync-config",
+        metavar="FILE",
+        help="rclone config file for configured rclone remotes",
+    )
+    parser.add_argument(
+        "--sync-ssh-key",
+        metavar="FILE",
+        help="SSH private key for ssh://, user@host:path or sftp:// remotes",
+    )
+    parser.add_argument(
+        "--sync-ssh-port",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="SSH port for ssh://, user@host:path or sftp:// remotes",
+    )
+    parser.add_argument(
         "--output", metavar="LOCAL", help="local output path for --download/--export"
     )
     parser.add_argument(
@@ -292,11 +347,41 @@ def main(argv=None):
         parser.error("--export cannot be combined with --upload/--download")
     if args.export and args.remote:
         parser.error("--remote cannot be combined with --export")
-    if args.upload or args.download or args.export:
+    if args.export and args.sync:
+        parser.error("--sync cannot be combined with --export")
+    sync_mode = bool(args.sync or args.sync_to or args.sync_from)
+    sync_option_used = (
+        args.sync_tool is not None
+        or args.sync_delete
+        or args.sync_dry_run
+        or bool(args.sync_exclude)
+        or args.sync_config is not None
+        or args.sync_ssh_key is not None
+        or args.sync_ssh_port is not None
+    )
+    if args.sync_to and args.sync_from:
+        parser.error("--sync-to and --sync-from cannot be combined")
+    if sync_mode:
+        if not args.sync:
+            parser.error("--sync-to/--sync-from require --sync")
+        if not args.sync_to and not args.sync_from:
+            parser.error("--sync requires --sync-to or --sync-from")
+        if args.upload or args.download or args.export:
+            parser.error("--sync cannot be combined with --upload/--download/--export")
+        if args.remote:
+            parser.error("--remote cannot be combined with --sync")
         if command:
-            parser.error("a command cannot be combined with --upload/--download/--export")
-    elif not command:
-        parser.error("a command is required after --")
+            parser.error("a command cannot be combined with --sync")
+        if args.sync_ssh_port is not None and not (1 <= args.sync_ssh_port <= 65535):
+            parser.error("--sync-ssh-port must be between 1 and 65535")
+    else:
+        if sync_option_used:
+            parser.error("--sync-* options require --sync")
+        if args.upload or args.download or args.export:
+            if command:
+                parser.error("a command cannot be combined with --upload/--download/--export")
+        elif not command:
+            parser.error("a command is required after --")
     if args.format and not args.export:
         parser.error("--format requires --export")
 
@@ -337,6 +422,85 @@ def main(argv=None):
         except Exception as exc:
             print("wbexec: opening share link failed: %s" % exc, file=sys.stderr)
             return 1
+
+    if args.sync:
+        direction = "push" if args.sync_to else "pull"
+        remote_target = args.sync_to if args.sync_to else args.sync_from
+        payload = {
+            "path": args.sync,
+            "remote": remote_target,
+            "direction": direction,
+        }
+        if args.sync_tool:
+            payload["tool"] = args.sync_tool
+        if args.sync_delete:
+            payload["delete"] = True
+        if args.sync_dry_run:
+            payload["dry_run"] = True
+        if args.sync_exclude:
+            payload["exclude"] = list(args.sync_exclude)
+        if args.sync_config:
+            payload["config"] = args.sync_config
+        if args.sync_ssh_key:
+            payload["ssh_key"] = args.sync_ssh_key
+        if args.sync_ssh_port is not None:
+            payload["ssh_port"] = args.sync_ssh_port
+        try:
+            response = _post_json(
+                opener,
+                origin + "/__sync",
+                payload,
+                timeout=args.timeout + 15,
+                token=args.token,
+            )
+        except urllib.error.HTTPError as exc:
+            body = _decode_body(exc.read(8192))
+            try:
+                message = json.loads(body).get("error", body)
+            except Exception:
+                message = body[:500]
+            print("wbexec: HTTP %s: %s" % (exc.code, message), file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print("wbexec: sync request failed: %s" % exc, file=sys.stderr)
+            return 1
+        if not isinstance(response, dict) or not response.get("ok"):
+            message = response.get("error") if isinstance(response, dict) else None
+            print("wbexec: %s" % (message or "unexpected sync response"), file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(response, ensure_ascii=False, indent=2))
+            return 0
+        summary = response.get("summary") or {}
+        parts = []
+        if summary.get("files"):
+            parts.append("%d files" % summary["files"])
+        if summary.get("transferred_files"):
+            parts.append("%d transferred" % summary["transferred_files"])
+        if summary.get("created"):
+            parts.append("%d created" % summary["created"])
+        if summary.get("deleted"):
+            parts.append("%d deleted" % summary["deleted"])
+        transferred = summary.get("transferred_bytes") or 0
+        total = summary.get("total_bytes") or 0
+        if transferred:
+            parts.append("%d bytes transferred" % transferred)
+        if total:
+            parts.append("%d bytes total" % total)
+        detail = ", ".join(parts) if parts else "no changes reported"
+        verb = "sync dry-run" if response.get("dry_run") else "synced"
+        print(
+            "%s %s (%s): %s -> %s"
+            % (
+                verb,
+                response.get("direction"),
+                response.get("tool"),
+                response.get("path"),
+                response.get("remote"),
+            )
+        )
+        print("summary: %s" % detail)
+        return 0
 
     if args.export:
         payload = {"paths": list(args.export)}
